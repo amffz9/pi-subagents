@@ -7,10 +7,11 @@ A [Pi](https://github.com/earendil-works/pi) extension that delegates work to sp
 - Single-agent, parallel, and sequential chain workflows
 - Background jobs with completion messages and an optional synchronous mode
 - Up to 8 tasks per parallel workflow, with 4 child processes running concurrently
-- Live TUI status, job inspection, cancellation, and expanded result rendering
-- Per-agent model, thinking effort, tool, and system-prompt configuration
-- User-level agents by default, with guarded opt-in support for project agents
-- Process-tree cancellation and token/cost usage reporting
+- Live TUI status, job inspection, cancellation, and height-limited expanded result previews
+- Concrete failure reasons for unknown agents, process exits, cancellations, and model errors
+- Per-agent model, normalized thinking effort, tool, and system-prompt configuration
+- User-level agents by default, with trusted-project opt-in support for project agents
+- Cross-platform process-tree cancellation and per-agent token/cost usage reporting
 
 ## Requirements
 
@@ -82,13 +83,13 @@ Supported frontmatter:
 | --- | --- | --- |
 | `name` | Yes | Name passed to the `subagent` tool |
 | `description` | Yes | Short purpose shown during discovery |
-| `tools` | No | Comma-separated Pi tool names; omitted means Pi's defaults |
+| `tools` | No | Comma-separated Pi tool names or a YAML string array; omitted means Pi's defaults |
 | `model` | No | Pi model selector passed to the child process |
 | `effort` | No | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
 
 The Markdown body is appended to the child agent's system prompt.
 
-Project-controlled definitions can be placed in `.pi/agents/`. They are ignored by default. A tool call must set `agentScope` to `project` or `both`; interactive sessions also ask for confirmation unless `confirmProjectAgents` is explicitly disabled.
+Project-controlled definitions can be placed in `.pi/agents/`. They are ignored by default and can only run when Pi considers the project trusted. A tool call must set `agentScope` to `project` or `both`; interactive sessions also ask for confirmation unless `confirmProjectAgents` is explicitly disabled.
 
 ## Usage
 
@@ -104,7 +105,7 @@ Ask Pi naturally, or have it call the `subagent` tool directly.
 }
 ```
 
-The default `background: true` returns a job ID immediately. Pi receives a completion message when the job finishes.
+The default `background: true` returns a job ID immediately. Pi receives a completion message when the job finishes. Background execution requires a persistent TUI or RPC session; print and JSON sessions reject background calls with instructions to retry using `background: false`.
 
 ### Synchronous job
 
@@ -164,7 +165,7 @@ Each task may set `cwd`. Single mode can set `cwd` at the top level.
 | `/subagents` | Show active and recently completed jobs |
 | `/subagent-cancel <job-id>` | Cancel an active job and its child process tree |
 
-Expand a completed tool result in the TUI to inspect full task output, tool calls, usage, model, and thinking effort.
+Click or use Pi's tool-expansion keybinding on a completed result to inspect a height-limited preview of the end of each final response, together with its failure reason, actual model, effective/configured thinking effort, and token/cost usage. Internal tool traces are retained as structured details but are not sent back to the main model.
 
 ## Security and concurrency
 

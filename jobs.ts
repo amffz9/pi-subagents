@@ -32,6 +32,9 @@ export interface StartJobOptions<TResult> {
 	description: string;
 	workers: SubagentWorker[];
 	run: (signal: AbortSignal, jobId: string) => Promise<TResult>;
+	/** Returns a reason when a completed result represents a failure. */
+	failureReason?: (result: TResult) => string | undefined;
+	/** @deprecated Prefer failureReason so failed jobs retain their reason. */
 	isFailure?: (result: TResult) => boolean;
 	notifyOnFinish?: boolean;
 	cancelWhen?: AbortSignal;
@@ -74,7 +77,10 @@ export class SubagentJobManager<TResult> {
 
 		let removeCancelListener: (() => void) | undefined;
 		if (options.cancelWhen) {
-			const cancel = () => controller.abort();
+			const cancel = () => {
+				job.error = "Subagent job was cancelled with its parent request.";
+				controller.abort();
+			};
 			if (options.cancelWhen.aborted) cancel();
 			else {
 				options.cancelWhen.addEventListener("abort", cancel, { once: true });
@@ -88,14 +94,23 @@ export class SubagentJobManager<TResult> {
 				job.status = "running";
 				this.emitChange();
 				job.result = await options.run(controller.signal, id);
-				job.status = controller.signal.aborted
-					? "cancelled"
-					: options.isFailure?.(job.result)
-						? "failed"
-						: "completed";
+				if (controller.signal.aborted) {
+					job.status = "cancelled";
+				} else {
+					const failureReason = options.failureReason?.(job.result);
+					if (failureReason !== undefined) {
+						job.status = "failed";
+						job.error = failureReason;
+					} else if (options.isFailure?.(job.result)) {
+						job.status = "failed";
+						job.error = "Subagent job failed";
+					} else {
+						job.status = "completed";
+					}
+				}
 			})
 			.catch((error: unknown) => {
-				job.error = error instanceof Error ? error.message : String(error);
+				job.error ??= error instanceof Error ? error.message : String(error);
 				job.status = controller.signal.aborted ? "cancelled" : "failed";
 			})
 			.finally(async () => {
@@ -150,22 +165,28 @@ export class SubagentJobManager<TResult> {
 		return this.publicJob(job);
 	}
 
-	async cancel(jobId: string, notifyOnFinish = true): Promise<boolean> {
+	async cancel(
+		jobId: string,
+		notifyOnFinish = true,
+		reason = "Subagent job was cancelled by the user.",
+	): Promise<boolean> {
 		const job = this.jobs.get(jobId);
 		if (!job || !ACTIVE_STATUSES.has(job.status)) return false;
 		job.notifyOnFinish = notifyOnFinish;
 		job.status = "cancelling";
+		job.error = reason;
 		job.controller.abort();
 		this.emitChange();
 		await job.completion;
 		return true;
 	}
 
-	async cancelAll(notifyOnFinish = false): Promise<void> {
+	async cancelAll(notifyOnFinish = false, reason = "Subagent job was cancelled during session shutdown."): Promise<void> {
 		const active = [...this.jobs.values()].filter((job) => ACTIVE_STATUSES.has(job.status));
 		for (const job of active) {
 			job.notifyOnFinish = notifyOnFinish;
 			job.status = "cancelling";
+			job.error = reason;
 			job.controller.abort();
 		}
 		this.emitChange();

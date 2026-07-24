@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Preserve asynchronous background jobs in persistent TUI/RPC sessions and reject them with a reason in print/JSON sessions.
+- Report concrete worker failure reasons, actual model metadata, normalized effort, and complete nested token/cost usage.
+- Limit expanded TUI blocks to the end of final agent responses and keep internal traces out of model-visible content.
+- Require project trust before loading project-local agent definitions.
+- Harden agent frontmatter parsing and cross-platform process-tree cancellation.
+
+### Added
+
+- Regression coverage for malformed definitions, lifecycle policy, failure reasons, usage aggregation, capped rendering, chain output, and process-tree cancellation on Linux and Windows.
+
 ## [0.1.0] - 2026-07-24
 
 ### Added

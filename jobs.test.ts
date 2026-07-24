@@ -34,7 +34,28 @@ test("start returns immediately and completion is retained", async () => {
 	assert.deepEqual(completed, [job.id]);
 });
 
-test("failure predicate marks a completed workflow as failed", async () => {
+test("result failure reasons are retained and delivered to completion hooks", async () => {
+	let finishedError: string | undefined;
+	const manager = new SubagentJobManager<{ error?: string }>({
+		onFinish: (job) => {
+			finishedError = job.error;
+		},
+	});
+	const job = manager.start({
+		mode: "single",
+		description: "review",
+		workers: [worker],
+		run: async () => ({ error: "review found blocking issues" }),
+		failureReason: (result) => result.error,
+	});
+
+	const result = await manager.wait(job.id);
+	assert.equal(result?.status, "failed");
+	assert.equal(result?.error, "review found blocking issues");
+	assert.equal(finishedError, "review found blocking issues");
+});
+
+test("failure predicate remains supported", async () => {
 	const manager = new SubagentJobManager<number>();
 	const job = manager.start({
 		mode: "single",
@@ -43,13 +64,15 @@ test("failure predicate marks a completed workflow as failed", async () => {
 		run: async () => 1,
 		isFailure: (result) => result !== 0,
 	});
-	assert.equal((await manager.wait(job.id))?.status, "failed");
+	const result = await manager.wait(job.id);
+	assert.equal(result?.status, "failed");
+	assert.equal(result?.error, "Subagent job failed");
 });
 
 test("cancel waits for abort cleanup and suppresses shutdown notifications", async () => {
 	let cleaned = false;
 	let notifications = 0;
-	const manager = new SubagentJobManager<void>({
+	const manager = new SubagentJobManager<string>({
 		onFinish: () => {
 			notifications++;
 		},
@@ -58,6 +81,7 @@ test("cancel waits for abort cleanup and suppresses shutdown notifications", asy
 		mode: "single",
 		description: "long task",
 		workers: [worker],
+		failureReason: () => "workflow failed",
 		run: async (signal) => {
 			await new Promise<void>((resolve) => {
 				signal.addEventListener(
@@ -69,13 +93,16 @@ test("cancel waits for abort cleanup and suppresses shutdown notifications", asy
 					{ once: true },
 				);
 			});
+			return "failed workflow";
 		},
 	});
 
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	await manager.cancelAll(false);
 	assert.equal(cleaned, true);
-	assert.equal(manager.get(job.id)?.status, "cancelled");
+	const result = manager.get(job.id);
+	assert.equal(result?.status, "cancelled");
+	assert.equal(result?.error, "Subagent job was cancelled during session shutdown.");
 	assert.equal(notifications, 0);
 });
 

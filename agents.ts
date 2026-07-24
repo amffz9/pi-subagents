@@ -11,10 +11,15 @@ export type AgentEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh
 
 const AGENT_EFFORTS = new Set<AgentEffort>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
-function parseAgentEffort(value: string | undefined, filePath: string): AgentEffort | undefined {
+function parseAgentEffort(value: string | undefined, filePath: string, diagnostics: AgentDiagnostic[]): AgentEffort | undefined {
 	if (value === undefined) return undefined;
 	if (AGENT_EFFORTS.has(value as AgentEffort)) return value as AgentEffort;
-	console.warn(`[subagent] Ignoring invalid effort "${value}" in ${filePath}.`);
+	diagnostics.push({
+		code: "invalid-field",
+		filePath,
+		field: "effort",
+		message: `Invalid effort "${value}". Expected one of: ${[...AGENT_EFFORTS].join(", ")}.`,
+	});
 	return undefined;
 }
 
@@ -29,23 +34,53 @@ export interface AgentConfig {
 	filePath: string;
 }
 
+export type AgentDiagnosticCode = "directory-read-error" | "file-read-error" | "invalid-yaml" | "invalid-frontmatter" | "invalid-field";
+
+export interface AgentDiagnostic {
+	code: AgentDiagnosticCode;
+	filePath: string;
+	message: string;
+	field?: "name" | "description" | "tools" | "model" | "effort";
+}
+
 export interface AgentDiscoveryResult {
 	agents: AgentConfig[];
+	diagnostics: AgentDiagnostic[];
 	projectAgentsDir: string | null;
 }
 
-function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig[] {
-	const agents: AgentConfig[] = [];
+interface AgentLoadResult {
+	agents: AgentConfig[];
+	diagnostics: AgentDiagnostic[];
+}
 
-	if (!fs.existsSync(dir)) {
-		return agents;
+function isNonEmptyString(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0;
+}
+
+function parseTools(value: unknown, filePath: string, diagnostics: AgentDiagnostic[]): string[] | null | undefined {
+	if (value === undefined) return undefined;
+	const tools = typeof value === "string" ? value.split(",") : Array.isArray(value) && value.every((tool) => typeof tool === "string") ? value : undefined;
+	if (!tools) {
+		diagnostics.push({ code: "invalid-field", filePath, field: "tools", message: "Tools must be a comma-separated string or an array of strings." });
+		return null;
 	}
+	const normalized = tools.map((tool) => tool.trim()).filter(Boolean);
+	return normalized.length > 0 ? normalized : undefined;
+}
+
+function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentLoadResult {
+	const agents: AgentConfig[] = [];
+	const diagnostics: AgentDiagnostic[] = [];
+
+	if (!fs.existsSync(dir)) return { agents, diagnostics };
 
 	let entries: fs.Dirent[];
 	try {
 		entries = fs.readdirSync(dir, { withFileTypes: true });
 	} catch {
-		return agents;
+		diagnostics.push({ code: "directory-read-error", filePath: dir, message: "Could not read agent directory." });
+		return { agents, diagnostics };
 	}
 
 	for (const entry of entries) {
@@ -57,33 +92,56 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 		try {
 			content = fs.readFileSync(filePath, "utf-8");
 		} catch {
+			diagnostics.push({ code: "file-read-error", filePath, message: "Could not read agent file." });
 			continue;
 		}
 
-		const { frontmatter, body } = parseFrontmatter<Record<string, string>>(content);
-
-		if (!frontmatter.name || !frontmatter.description) {
+		let frontmatter: unknown;
+		let body: string;
+		try {
+			({ frontmatter, body } = parseFrontmatter(content));
+		} catch {
+			diagnostics.push({ code: "invalid-yaml", filePath, message: "Could not parse YAML frontmatter." });
+			continue;
+		}
+		if (typeof frontmatter !== "object" || frontmatter === null || Array.isArray(frontmatter)) {
+			diagnostics.push({ code: "invalid-frontmatter", filePath, message: "Frontmatter must be a YAML mapping." });
 			continue;
 		}
 
-		const tools = frontmatter.tools
-			?.split(",")
-			.map((t: string) => t.trim())
-			.filter(Boolean);
+		const fields = frontmatter as Record<string, unknown>;
+		if (!isNonEmptyString(fields.name)) {
+			diagnostics.push({ code: "invalid-field", filePath, field: "name", message: "Name must be a non-empty string." });
+			continue;
+		}
+		if (!isNonEmptyString(fields.description)) {
+			diagnostics.push({ code: "invalid-field", filePath, field: "description", message: "Description must be a non-empty string." });
+			continue;
+		}
+		if (fields.model !== undefined && typeof fields.model !== "string") {
+			diagnostics.push({ code: "invalid-field", filePath, field: "model", message: "Model must be a string." });
+			continue;
+		}
+		if (fields.effort !== undefined && typeof fields.effort !== "string") {
+			diagnostics.push({ code: "invalid-field", filePath, field: "effort", message: "Effort must be a string." });
+			continue;
+		}
+		const tools = parseTools(fields.tools, filePath, diagnostics);
+		if (tools === null) continue;
 
 		agents.push({
-			name: frontmatter.name,
-			description: frontmatter.description,
-			tools: tools && tools.length > 0 ? tools : undefined,
-			model: frontmatter.model,
-			effort: parseAgentEffort(frontmatter.effort, filePath),
+			name: fields.name,
+			description: fields.description,
+			tools,
+			model: fields.model,
+			effort: parseAgentEffort(fields.effort, filePath, diagnostics),
 			systemPrompt: body,
 			source,
 			filePath,
 		});
 	}
 
-	return agents;
+	return { agents, diagnostics };
 }
 
 function isDirectory(p: string): boolean {
@@ -110,21 +168,21 @@ export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryRe
 	const userDir = path.join(getAgentDir(), "agents");
 	const projectAgentsDir = findNearestProjectAgentsDir(cwd);
 
-	const userAgents = scope === "project" ? [] : loadAgentsFromDir(userDir, "user");
-	const projectAgents = scope === "user" || !projectAgentsDir ? [] : loadAgentsFromDir(projectAgentsDir, "project");
+	const userResult = scope === "project" ? { agents: [], diagnostics: [] } : loadAgentsFromDir(userDir, "user");
+	const projectResult = scope === "user" || !projectAgentsDir ? { agents: [], diagnostics: [] } : loadAgentsFromDir(projectAgentsDir, "project");
 
 	const agentMap = new Map<string, AgentConfig>();
 
 	if (scope === "both") {
-		for (const agent of userAgents) agentMap.set(agent.name, agent);
-		for (const agent of projectAgents) agentMap.set(agent.name, agent);
+		for (const agent of userResult.agents) agentMap.set(agent.name, agent);
+		for (const agent of projectResult.agents) agentMap.set(agent.name, agent);
 	} else if (scope === "user") {
-		for (const agent of userAgents) agentMap.set(agent.name, agent);
+		for (const agent of userResult.agents) agentMap.set(agent.name, agent);
 	} else {
-		for (const agent of projectAgents) agentMap.set(agent.name, agent);
+		for (const agent of projectResult.agents) agentMap.set(agent.name, agent);
 	}
 
-	return { agents: Array.from(agentMap.values()), projectAgentsDir };
+	return { agents: Array.from(agentMap.values()), diagnostics: [...userResult.diagnostics, ...projectResult.diagnostics], projectAgentsDir };
 }
 
 export function formatAgentList(agents: AgentConfig[], maxItems: number): { text: string; remaining: number } {

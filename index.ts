@@ -6,12 +6,13 @@
  * agent. Set background: false for the synchronous fallback.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { Message } from "@earendil-works/pi-ai";
+import type { Message, StopReason, Usage } from "@earendil-works/pi-ai";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	CONFIG_DIR_NAME,
@@ -19,10 +20,12 @@ import {
 	type ExtensionContext,
 	getAgentDir,
 	getMarkdownTheme,
+	keyHint,
 	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
+import { Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
+import { canUseAgentScope } from "./access-policy.ts";
 import { type AgentConfig, type AgentEffort, type AgentScope, discoverAgents } from "./agents.ts";
 import {
 	SubagentJobManager,
@@ -31,26 +34,24 @@ import {
 	type SubagentWorker,
 	type SubagentWorkerStatus,
 } from "./jobs.ts";
+import { selectDisplayEffort } from "./effort.ts";
+import { resolveBackgroundPolicy } from "./execution-policy.ts";
+import { type FailureDetails, resolveProcessFailure } from "./failures.ts";
+import { processGroupExists, terminateProcessTree } from "./process-tree.ts";
+import { HeightLimitedComponent } from "./rendering.ts";
+import { aggregateUsage as aggregatePiUsage, emptyUsage, getFinalOutput, tailOutputLines } from "./results.ts";
 import { truncateModelOutput } from "./output.ts";
+import { formatWorkflowResponse } from "./workflow-content.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
-const PER_TASK_OUTPUT_CAP = 50 * 1024;
 const COMPLETION_OUTPUT_CAP = 50 * 1024;
 const DESCRIPTION_LIMIT = 80;
 const COMPLETION_MESSAGE_TYPE = "subagent-completion";
 const STATUS_ID = "subagents";
 const WIDGET_ID = "subagents-running";
-
-interface UsageStats {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	cost: number;
-	contextTokens: number;
-	turns: number;
-}
+const EXPANDED_MAX_ROWS = 24;
+const CHILD_REPORTER_PATH = fileURLToPath(new URL("./child-reporter.ts", import.meta.url));
 
 interface SingleResult {
 	agent: string;
@@ -58,13 +59,20 @@ interface SingleResult {
 	task: string;
 	description: string;
 	exitCode: number;
+	exitSignal?: NodeJS.Signals;
 	messages: Message[];
 	stderr: string;
-	usage: UsageStats;
+	usage: Usage;
+	turns: number;
+	provider?: string;
 	model?: string;
+	requestedModel?: string;
+	requestedEffort?: AgentEffort;
 	effort?: AgentEffort;
-	stopReason?: string;
+	modelEffort?: string;
+	stopReason?: StopReason;
 	errorMessage?: string;
+	failure?: FailureDetails;
 	step?: number;
 }
 
@@ -72,6 +80,8 @@ interface SubagentDetails {
 	mode: SubagentJobMode;
 	agentScope: AgentScope;
 	projectAgentsDir: string | null;
+	workflowStatus: "running" | "completed" | "failed" | "cancelled";
+	failureReason?: string;
 	results: SingleResult[];
 }
 
@@ -88,10 +98,6 @@ interface CompletionMessageDetails {
 	error?: string;
 }
 
-function emptyUsage(): UsageStats {
-	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 };
-}
-
 function oneLineDescription(description: string | undefined, task: string): string {
 	const source = description?.trim() || task;
 	const oneLine = source.replace(/\s+/g, " ").trim() || "Delegated task";
@@ -105,90 +111,52 @@ function formatTokens(count: number): string {
 	return `${(count / 1000000).toFixed(1)}M`;
 }
 
-function formatUsageStats(usage: Partial<UsageStats>, model?: string, effort?: AgentEffort): string {
+function formatUsageStats(usage: Usage, turns = 0, model?: string, effort?: string): string {
 	const parts: string[] = [];
-	if (usage.turns) parts.push(`${usage.turns} turn${usage.turns > 1 ? "s" : ""}`);
-	if (usage.input) parts.push(`↑${formatTokens(usage.input)}`);
-	if (usage.output) parts.push(`↓${formatTokens(usage.output)}`);
+	if (turns) parts.push(`${turns} turn${turns > 1 ? "s" : ""}`);
+	parts.push(`↑${formatTokens(usage.input)}`, `↓${formatTokens(usage.output)}`);
 	if (usage.cacheRead) parts.push(`R${formatTokens(usage.cacheRead)}`);
 	if (usage.cacheWrite) parts.push(`W${formatTokens(usage.cacheWrite)}`);
-	if (usage.cost) parts.push(`$${usage.cost.toFixed(4)}`);
-	if (usage.contextTokens) parts.push(`ctx:${formatTokens(usage.contextTokens)}`);
+	parts.push(`tok:${formatTokens(usage.totalTokens)}`);
+	if (usage.cost.total) parts.push(`$${usage.cost.total.toFixed(4)}`);
 	if (model) parts.push(effort ? `${model}:${effort}` : model);
+	else if (effort) parts.push(`effort:${effort}`);
 	return parts.join(" ");
 }
 
-function aggregateUsage(results: SingleResult[]): UsageStats {
-	const total = emptyUsage();
-	for (const result of results) {
-		total.input += result.usage.input;
-		total.output += result.usage.output;
-		total.cacheRead += result.usage.cacheRead;
-		total.cacheWrite += result.usage.cacheWrite;
-		total.cost += result.usage.cost;
-		total.turns += result.usage.turns;
-		total.contextTokens = Math.max(total.contextTokens, result.usage.contextTokens);
-	}
-	return total;
-}
-
-function getFinalOutput(messages: Message[]): string {
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const message = messages[i];
-		if (message.role !== "assistant") continue;
-		for (const part of message.content) {
-			if (part.type === "text") return part.text;
-		}
-	}
-	return "";
+function aggregateResultUsage(results: SingleResult[]): Usage {
+	return aggregatePiUsage(results.map((result) => result.usage));
 }
 
 function isFailedResult(result: SingleResult): boolean {
-	return result.exitCode > 0 || result.stopReason === "error" || result.stopReason === "aborted";
+	return result.failure !== undefined;
 }
 
 function getResultOutput(result: SingleResult): string {
-	if (isFailedResult(result)) {
-		return result.errorMessage || result.stderr || getFinalOutput(result.messages) || "(no output)";
-	}
-	return getFinalOutput(result.messages) || "(no output)";
+	return getFinalOutput(result.messages) || (result.failure ? result.failure.message : "(no output)");
 }
 
-function resultHasFailure(result: SubagentToolResult): boolean {
-	return result.details?.results.some(isFailedResult) ?? true;
-}
-
-function truncateParallelOutput(output: string): string {
-	return truncateModelOutput(output, PER_TASK_OUTPUT_CAP, "is available in the expanded completion details");
+function getWorkflowFailureReason(result: SubagentToolResult): string | undefined {
+	return result.details?.failureReason ?? result.details?.results.find(isFailedResult)?.failure?.message;
 }
 
 function formatWorkflowContent(details: SubagentDetails): string {
-	let content: string;
-	if (details.results.length === 0) {
-		content = "No subagent results.";
-	} else if (details.mode === "single") {
-		const result = details.results[0];
-		content = `Subagent ${result.agent} ${isFailedResult(result) ? "failed" : "completed"}.\n\n${getResultOutput(result)}`;
-	} else if (details.mode === "chain") {
-		const completed = details.results.filter((result) => !isFailedResult(result)).length;
-		const sections = details.results.map(
-			(result) =>
-				`### Step ${result.step}: ${result.agent} — ${isFailedResult(result) ? "failed" : "completed"}\n\n${truncateParallelOutput(getResultOutput(result))}`,
-		);
-		content = `Subagent chain: ${completed}/${details.results.length} steps succeeded.\n\n${sections.join("\n\n---\n\n")}`;
-	} else {
-		const succeeded = details.results.filter((result) => !isFailedResult(result)).length;
-		const sections = details.results.map(
-			(result) =>
-				`### ${result.agent} — ${isFailedResult(result) ? "failed" : "completed"}\n\n${truncateParallelOutput(getResultOutput(result))}`,
-		);
-		content = `Parallel subagents: ${succeeded}/${details.results.length} succeeded.\n\n${sections.join("\n\n---\n\n")}`;
-	}
-	return truncateModelOutput(content, COMPLETION_OUTPUT_CAP, "is available in the expanded tool details");
+	return formatWorkflowResponse(
+		details.mode,
+		details.results.map((result) => ({
+			agent: result.agent,
+			step: result.step,
+			response: getResultOutput(result),
+			failureReason: result.failure?.message,
+		})),
+		COMPLETION_OUTPUT_CAP,
+		details.failureReason,
+	);
 }
 
 class AbortableSemaphore {
 	private active = 0;
+	private readonly limit: number;
 	private readonly waiters: Array<{
 		signal: AbortSignal;
 		resolve: (release: () => void) => void;
@@ -196,7 +164,9 @@ class AbortableSemaphore {
 		onAbort: () => void;
 	}> = [];
 
-	constructor(private readonly limit: number) {}
+	constructor(limit: number) {
+		this.limit = limit;
+	}
 
 	async acquire(signal: AbortSignal): Promise<() => void> {
 		if (signal.aborted) throw new Error("Subagent job was cancelled");
@@ -281,33 +251,6 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	return { command: "pi", args };
 }
 
-function processGroupExists(pid: number): boolean {
-	if (process.platform === "win32") return false;
-	try {
-		process.kill(-pid, 0);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
-	}
-}
-
-function terminateProcessTree(proc: ChildProcess, signal: NodeJS.Signals): void {
-	if (!proc.pid) return;
-	if (process.platform !== "win32") {
-		try {
-			process.kill(-proc.pid, signal);
-			return;
-		} catch {
-			// Fall back to the direct child when process groups are unavailable.
-		}
-	}
-	try {
-		proc.kill(signal);
-	} catch {
-		// The process already exited.
-	}
-}
-
 type OnUpdateCallback = (partial: SubagentToolResult) => void;
 
 async function runSingleAgent(
@@ -326,6 +269,7 @@ async function runSingleAgent(
 	const agent = agents.find((candidate) => candidate.name === agentName);
 	if (!agent) {
 		const available = agents.map((candidate) => `"${candidate.name}"`).join(", ") || "none";
+		const message = `Unknown agent: "${agentName}". Available agents: ${available}.`;
 		return {
 			agent: agentName,
 			agentSource: "unknown",
@@ -333,13 +277,15 @@ async function runSingleAgent(
 			description,
 			exitCode: 1,
 			messages: [],
-			stderr: `Unknown agent: "${agentName}". Available agents: ${available}.`,
+			stderr: message,
 			usage: emptyUsage(),
+			turns: 0,
+			failure: { kind: "unknown-agent", message, exitCode: 1 },
 			step,
 		};
 	}
 
-	const args = ["--mode", "json", "-p", "--no-session"];
+	const args = ["--mode", "json", "-p", "--no-session", "--extension", CHILD_REPORTER_PATH];
 	if (agent.model) args.push("--model", agent.model);
 	if (agent.effort) args.push("--thinking", agent.effort);
 	if (agent.tools?.length) args.push("--tools", agent.tools.join(","));
@@ -354,8 +300,9 @@ async function runSingleAgent(
 		messages: [],
 		stderr: "",
 		usage: emptyUsage(),
-		model: agent.model,
-		effort: agent.effort,
+		turns: 0,
+		requestedModel: agent.model,
+		requestedEffort: agent.effort,
 		step,
 	};
 	const emitUpdate = () => {
@@ -376,37 +323,40 @@ async function runSingleAgent(
 
 		const releaseProcessSlot = await processSlots.acquire(signal);
 		onStart();
-		let exitCode: number;
+		let exit: { code: number; signal?: NodeJS.Signals };
 		try {
-			exitCode = await new Promise<number>((resolve) => {
+			exit = await new Promise<{ code: number; signal?: NodeJS.Signals }>((resolve) => {
 				const invocation = getPiInvocation(args);
 				const proc = spawn(invocation.command, invocation.args, {
 					cwd: cwd ?? defaultCwd,
 					detached: process.platform !== "win32",
 					shell: false,
-					stdio: ["ignore", "pipe", "pipe"],
+					stdio: ["ignore", "pipe", "pipe", "pipe"],
 				});
 			let buffer = "";
+			let metadataBuffer = "";
 			let settled = false;
 			let killTimer: ReturnType<typeof setTimeout> | undefined;
 			let groupPollTimer: ReturnType<typeof setTimeout> | undefined;
+			let abortDeadline = 0;
 
-			const finish = (code: number) => {
+			const finish = (code: number, exitSignal?: NodeJS.Signals) => {
 				if (settled) return;
 				settled = true;
 				if (killTimer) clearTimeout(killTimer);
 				if (groupPollTimer) clearTimeout(groupPollTimer);
 				signal.removeEventListener("abort", abortProcess);
-				resolve(code);
+				resolve({ code, signal: exitSignal });
 			};
-			const waitForAbortedProcessGroup = (code: number) => {
-				if (!proc.pid || !processGroupExists(proc.pid)) {
-					finish(code);
+			const waitForAbortedProcessGroup = (code: number, exitSignal?: NodeJS.Signals) => {
+				if (!proc.pid || !processGroupExists(proc.pid) || (abortDeadline > 0 && Date.now() >= abortDeadline)) {
+					finish(code, exitSignal);
 					return;
 				}
-				groupPollTimer = setTimeout(() => waitForAbortedProcessGroup(code), 50);
+				groupPollTimer = setTimeout(() => waitForAbortedProcessGroup(code, exitSignal), 50);
 			};
 			const abortProcess = () => {
+				abortDeadline ||= Date.now() + 10_000;
 				terminateProcessTree(proc, "SIGTERM");
 				killTimer = setTimeout(() => {
 					if (!settled) terminateProcessTree(proc, "SIGKILL");
@@ -424,18 +374,11 @@ async function runSingleAgent(
 					const message = event.message as Message;
 					currentResult.messages.push(message);
 					if (message.role === "assistant") {
-						currentResult.usage.turns++;
-						const usage = message.usage;
-						if (usage) {
-							currentResult.usage.input += usage.input || 0;
-							currentResult.usage.output += usage.output || 0;
-							currentResult.usage.cacheRead += usage.cacheRead || 0;
-							currentResult.usage.cacheWrite += usage.cacheWrite || 0;
-							currentResult.usage.cost += usage.cost?.total || 0;
-							currentResult.usage.contextTokens = usage.totalTokens || 0;
-						}
-						if (!currentResult.model && message.model) currentResult.model = message.model;
-						if (message.stopReason) currentResult.stopReason = message.stopReason;
+						currentResult.turns++;
+						currentResult.usage = aggregatePiUsage([currentResult.usage, message.usage]);
+						currentResult.provider = message.provider;
+						currentResult.model = message.model;
+						currentResult.stopReason = message.stopReason;
 						if (message.errorMessage) currentResult.errorMessage = message.errorMessage;
 					}
 					emitUpdate();
@@ -444,6 +387,23 @@ async function runSingleAgent(
 					emitUpdate();
 				}
 			};
+
+				const processMetadataLine = (line: string) => {
+					try {
+						const metadata = JSON.parse(line) as {
+							type?: string;
+							provider?: string;
+							model?: string;
+							effort?: AgentEffort;
+						};
+						if (metadata.type !== "subagent-runtime") return;
+						if (metadata.provider) currentResult.provider = metadata.provider;
+						if (metadata.model) currentResult.model = metadata.model;
+						if (metadata.effort) currentResult.effort = metadata.effort;
+					} catch {
+						// Ignore malformed optional runtime metadata.
+					}
+				};
 
 				proc.stdout?.on("data", (data) => {
 					buffer += data.toString();
@@ -454,17 +414,26 @@ async function runSingleAgent(
 				proc.stderr?.on("data", (data) => {
 					currentResult.stderr += data.toString();
 				});
-				proc.on("close", (code) => {
+				proc.stdio[3]?.on("data", (data) => {
+					metadataBuffer += data.toString();
+					const lines = metadataBuffer.split("\n");
+					metadataBuffer = lines.pop() || "";
+					for (const line of lines) processMetadataLine(line);
+				});
+				proc.on("close", (code, exitSignal) => {
 					if (buffer.trim()) processLine(buffer);
+					if (metadataBuffer.trim()) processMetadataLine(metadataBuffer);
 					const resolvedCode = code ?? 1;
+					const resolvedSignal = exitSignal ?? undefined;
 					if (signal.aborted && proc.pid && processGroupExists(proc.pid)) {
-						waitForAbortedProcessGroup(resolvedCode);
+						waitForAbortedProcessGroup(resolvedCode, resolvedSignal);
 					} else {
-						finish(resolvedCode);
+						finish(resolvedCode, resolvedSignal);
 					}
 				});
 				proc.on("error", (error) => {
 					currentResult.stderr += `${error.message}\n`;
+					currentResult.failure = { kind: "spawn", message: `Failed to start subagent: ${error.message}` };
 					finish(1);
 				});
 				signal.addEventListener("abort", abortProcess, { once: true });
@@ -474,8 +443,17 @@ async function runSingleAgent(
 			releaseProcessSlot();
 		}
 
-		currentResult.exitCode = exitCode;
-		if (signal.aborted) throw new Error("Subagent was aborted");
+		currentResult.exitCode = exit.code;
+		currentResult.exitSignal = exit.signal;
+		if (signal.aborted) throw new Error("Subagent was cancelled");
+		currentResult.failure = resolveProcessFailure({
+			existing: currentResult.failure,
+			stopReason: currentResult.stopReason,
+			errorMessage: currentResult.errorMessage,
+			exitCode: exit.code,
+			signal: exit.signal,
+			stderr: currentResult.stderr,
+		});
 		return currentResult;
 	} finally {
 		if (tempDir) {
@@ -565,13 +543,19 @@ async function runWorkflow(
 	signal: AbortSignal,
 	onUpdate: OnUpdateCallback | undefined,
 	setWorkerStatus: (index: number, status: SubagentWorkerStatus) => void,
+	resolveModelEffort: (result: SingleResult) => void,
 ): Promise<SubagentToolResult> {
-	const makeDetails = (results: SingleResult[]): SubagentDetails => ({
-		mode,
-		agentScope,
-		projectAgentsDir,
-		results,
-	});
+	const makeDetails = (results: SingleResult[]): SubagentDetails => {
+		const failed = results.find(isFailedResult);
+		return {
+			mode,
+			agentScope,
+			projectAgentsDir,
+			workflowStatus: failed ? "failed" : results.some((result) => result.exitCode === -1) ? "running" : "completed",
+			failureReason: failed?.failure?.message,
+			results,
+		};
+	};
 
 	if (mode === "chain") {
 		const results: SingleResult[] = [];
@@ -605,18 +589,25 @@ async function runWorkflow(
 				setWorkerStatus(index, signal.aborted ? "cancelled" : "failed");
 				throw error;
 			}
+			resolveModelEffort(result);
 			results.push(result);
 			setWorkerStatus(index, isFailedResult(result) ? "failed" : "completed");
 			if (isFailedResult(result)) {
+				const details = makeDetails(results);
 				return {
-					content: [{ type: "text", text: formatWorkflowContent(makeDetails(results)) }],
-					details: makeDetails(results),
+					content: [{ type: "text", text: formatWorkflowContent(details) }],
+					details,
+					usage: aggregateResultUsage(results),
 				};
 			}
 			previousOutput = getFinalOutput(result.messages);
 		}
 		const details = makeDetails(results);
-		return { content: [{ type: "text", text: formatWorkflowContent(details) }], details };
+		return {
+			content: [{ type: "text", text: formatWorkflowContent(details) }],
+			details,
+			usage: aggregateResultUsage(results),
+		};
 	}
 
 	if (mode === "parallel") {
@@ -630,6 +621,7 @@ async function runWorkflow(
 			messages: [],
 			stderr: "",
 			usage: emptyUsage(),
+			turns: 0,
 		}));
 		const emitUpdate = () => {
 			const done = allResults.filter((result) => result.exitCode !== -1).length;
@@ -659,6 +651,7 @@ async function runWorkflow(
 					},
 					makeDetails,
 				);
+				resolveModelEffort(result);
 				allResults[index] = result;
 				setWorkerStatus(index, isFailedResult(result) ? "failed" : "completed");
 				emitUpdate();
@@ -669,7 +662,11 @@ async function runWorkflow(
 			}
 		});
 		const details = makeDetails(results);
-		return { content: [{ type: "text", text: formatWorkflowContent(details) }], details };
+		return {
+			content: [{ type: "text", text: formatWorkflowContent(details) }],
+			details,
+			usage: aggregateResultUsage(results),
+		};
 	}
 
 	let result: SingleResult;
@@ -691,87 +688,82 @@ async function runWorkflow(
 		setWorkerStatus(0, signal.aborted ? "cancelled" : "failed");
 		throw error;
 	}
+	resolveModelEffort(result);
 	setWorkerStatus(0, isFailedResult(result) ? "failed" : "completed");
 	const details = makeDetails([result]);
-	return { content: [{ type: "text", text: formatWorkflowContent(details) }], details };
-}
-
-function formatToolCall(toolName: string, args: Record<string, unknown>, theme: any): string {
-	const shortenPath = (value: string) => {
-		const home = os.homedir();
-		return value.startsWith(home) ? `~${value.slice(home.length)}` : value;
+	return {
+		content: [{ type: "text", text: formatWorkflowContent(details) }],
+		details,
+		usage: result.usage,
 	};
-	if (toolName === "bash") {
-		const command = String(args.command || "...");
-		return theme.fg("muted", "$ ") + theme.fg("toolOutput", command.length > 100 ? `${command.slice(0, 100)}…` : command);
-	}
-	if (["read", "write", "edit", "ls"].includes(toolName)) {
-		const filePath = shortenPath(String(args.file_path || args.path || "."));
-		return theme.fg("muted", `${toolName} `) + theme.fg("accent", filePath);
-	}
-	const serialized = JSON.stringify(args);
-	return theme.fg("accent", toolName) + theme.fg("dim", ` ${serialized.length > 100 ? `${serialized.slice(0, 100)}…` : serialized}`);
 }
 
-function renderExpandedResult(details: SubagentDetails, theme: any): Container {
+function resultState(result: SingleResult): "running" | "completed" | "failed" {
+	if (result.exitCode === -1) return "running";
+	return isFailedResult(result) ? "failed" : "completed";
+}
+
+function formatResultSummary(result: SingleResult, theme: any): string {
+	const state = resultState(result);
+	const icon =
+		state === "running" ? theme.fg("warning", "⏳") : state === "failed" ? theme.fg("error", "✗") : theme.fg("success", "✓");
+	const model = result.model ?? result.requestedModel ?? "default model";
+	const effort = selectDisplayEffort({
+		modelEffort: result.modelEffort,
+		effectiveEffort: result.effort,
+		configuredEffort: result.requestedEffort,
+	});
+	const label = result.step ? `Step ${result.step}: ${result.agent}` : result.agent;
+	let summary = `${icon} ${theme.fg("accent", label)} ${theme.fg("dim", formatUsageStats(result.usage, result.turns, model, effort))}`;
+	if (result.failure) summary += `\n${theme.fg("error", oneLineDescription(undefined, result.failure.message))}`;
+	return summary;
+}
+
+function renderCollapsedResult(details: SubagentDetails, theme: any): Text {
+	if (details.results.length === 0) {
+		return new Text(theme.fg(details.workflowStatus === "failed" ? "error" : "muted", details.failureReason ?? "No subagent results."), 0, 0);
+	}
+	const lines = details.results.map((result) => formatResultSummary(result, theme));
+	if (details.results.length > 1) {
+		const turns = details.results.reduce((sum, result) => sum + result.turns, 0);
+		lines.push(theme.fg("dim", `Total: ${formatUsageStats(aggregateResultUsage(details.results), turns)}`));
+	}
+	lines.push(theme.fg("muted", keyHint("app.tools.expand", "to expand")));
+	return new Text(lines.join("\n"), 0, 0);
+}
+
+function renderExpandedResult(details: SubagentDetails, theme: any): HeightLimitedComponent {
 	const container = new Container();
-	const succeeded = details.results.filter((result) => !isFailedResult(result)).length;
-	const icon = succeeded === details.results.length ? theme.fg("success", "✓") : theme.fg("error", "✗");
+	const succeeded = details.results.filter((result) => resultState(result) === "completed").length;
+	const running = details.results.filter((result) => resultState(result) === "running").length;
+	const icon = running
+		? theme.fg("warning", "⏳")
+		: succeeded === details.results.length
+			? theme.fg("success", "✓")
+			: theme.fg("error", "✗");
 	container.addChild(
 		new Text(
-			`${icon} ${theme.fg("toolTitle", theme.bold(`subagent ${details.mode}`))} ${theme.fg("accent", `${succeeded}/${details.results.length} succeeded`)}`,
+			`${icon} ${theme.fg("toolTitle", theme.bold(`subagent ${details.mode}`))} ${theme.fg("accent", running ? `${running} running` : `${succeeded}/${details.results.length} succeeded`)}`,
 			0,
 			0,
 		),
 	);
-	const markdownTheme = getMarkdownTheme();
+
+	const outputRowsPerResult = Math.max(
+		1,
+		Math.floor((EXPANDED_MAX_ROWS - 2 - details.results.length) / Math.max(1, details.results.length)),
+	);
 	for (const result of details.results) {
-		container.addChild(new Spacer(1));
-		const label = result.step ? `Step ${result.step}: ${result.agent}` : result.agent;
-		const resultIcon = isFailedResult(result) ? theme.fg("error", "✗") : theme.fg("success", "✓");
-		container.addChild(new Text(`${theme.fg("muted", "─── ")}${theme.fg("accent", label)} ${resultIcon}`, 0, 0));
-		container.addChild(new Text(theme.fg("muted", "Description: ") + theme.fg("dim", result.description), 0, 0));
-		container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", result.task), 0, 0));
-		let renderedOutput = false;
-		for (const message of result.messages) {
-			if (message.role === "assistant") {
-				for (const part of message.content) {
-					if (part.type === "toolCall") {
-						container.addChild(
-							new Text(theme.fg("muted", "→ ") + formatToolCall(part.name, part.arguments, theme), 0, 0),
-						);
-					} else if (part.type === "text" && part.text.trim()) {
-						container.addChild(new Spacer(1));
-						container.addChild(new Markdown(part.text.trim(), 0, 0, markdownTheme));
-						renderedOutput = true;
-					}
-				}
-			} else if (message.role === "toolResult") {
-				const toolName = "toolName" in message ? message.toolName : "tool";
-				container.addChild(new Text(theme.fg("muted", `← ${toolName}`), 0, 0));
-				for (const part of message.content) {
-					if (part.type === "text" && part.text.trim()) {
-						container.addChild(new Markdown(part.text.trim(), 0, 0, markdownTheme));
-						renderedOutput = true;
-					}
-				}
-			}
-		}
-		if (!renderedOutput) {
-			container.addChild(new Spacer(1));
-			container.addChild(new Markdown(getResultOutput(result).trim(), 0, 0, markdownTheme));
-		}
-		const usage = formatUsageStats(result.usage, result.model, result.effort);
-		if (usage) container.addChild(new Text(theme.fg("dim", usage), 0, 0));
+		container.addChild(new Text(formatResultSummary(result, theme), 0, 0));
+		const output = getFinalOutput(result.messages).trim();
+		if (output) container.addChild(new Markdown(tailOutputLines(output, outputRowsPerResult), 0, 0, getMarkdownTheme()));
 	}
-	if (details.results.length > 1) {
-		const total = formatUsageStats(aggregateUsage(details.results));
-		if (total) {
-			container.addChild(new Spacer(1));
-			container.addChild(new Text(theme.fg("dim", `Total: ${total}`), 0, 0));
-		}
-	}
-	return container;
+
+	return new HeightLimitedComponent(container, {
+		maxRows: EXPANDED_MAX_ROWS,
+		headerRows: 1,
+		indicator: (clippedRows) => theme.fg("muted", `… ${clippedRows} earlier rendered rows clipped …`),
+	});
 }
 
 export default function subagentExtension(pi: ExtensionAPI): void {
@@ -805,17 +797,14 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		onChange: updateUi,
 		onFinish: (job) => {
 			if (shuttingDown) return;
-			const fullContent = job.result
-				? `Subagent background job ${job.id} finished with status ${job.status}.\n\n${job.result.content
-						.filter((part): part is { type: "text"; text: string } => part.type === "text")
-						.map((part) => part.text)
-						.join("\n")}`
-				: `Subagent background job ${job.id} finished with status ${job.status}.\n\n${job.error || "No result was returned."}`;
-			const content = truncateModelOutput(
-				fullContent,
-				COMPLETION_OUTPUT_CAP,
-				"remains available with Ctrl+O",
-			);
+			const responseText = job.result?.content
+				.filter((part): part is { type: "text"; text: string } => part.type === "text")
+				.map((part) => part.text)
+				.join("\n");
+			const fullContent = responseText
+				? `Subagent background job ${job.id} ${job.status}.\n\n${responseText}`
+				: `Subagent background job ${job.id} ${job.status}: ${job.error || "No result was returned."}`;
+			const content = truncateModelOutput(fullContent, COMPLETION_OUTPUT_CAP, "was clipped");
 			pi.sendMessage(
 				{
 					customType: COMPLETION_MESSAGE_TYPE,
@@ -846,17 +835,19 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		const status = details?.status ?? "completed";
 		const icon = status === "completed" ? theme.fg("success", "✓") : status === "cancelled" ? theme.fg("warning", "■") : theme.fg("error", "✗");
 		const summary = `${icon} ${theme.fg("toolTitle", theme.bold(`Subagent ${details?.jobId ?? "job"}`))} ${theme.fg("muted", `${status} — ${details?.description ?? "background task"}`)}`;
-		if (!expanded) return new Text(summary, 0, 0);
+		if (details?.result?.results.length) {
+			if (expanded) return renderExpandedResult(details.result, theme);
+			const container = new Container();
+			container.addChild(new Text(summary, 0, 0));
+			container.addChild(renderCollapsedResult(details.result, theme));
+			return container;
+		}
+		const content = typeof message.content === "string" ? message.content : details?.error || "No completion details.";
+		if (!expanded) return new Text(`${summary}\n${theme.fg("error", content)}`, 0, 0);
 		const container = new Container();
 		container.addChild(new Text(summary, 0, 0));
-		container.addChild(new Spacer(1));
-		if (details?.result?.results.length) {
-			container.addChild(renderExpandedResult(details.result, theme));
-		} else {
-			const content = typeof message.content === "string" ? message.content : details?.error || "No completion details.";
-			container.addChild(new Markdown(content, 0, 0, getMarkdownTheme()));
-		}
-		return container;
+		container.addChild(new Markdown(tailOutputLines(content, EXPANDED_MAX_ROWS - 2), 0, 0, getMarkdownTheme()));
+		return new HeightLimitedComponent(container, { maxRows: EXPANDED_MAX_ROWS, headerRows: 1 });
 	});
 
 	pi.registerCommand("subagents", {
@@ -871,7 +862,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			const lines = allJobs.map((job) => {
 				const elapsed = Math.max(0, (job.finishedAt ?? Date.now()) - job.startedAt);
 				const workers = job.workers.map((worker) => `${worker.agent}:${worker.status}`).join(", ");
-				return `${job.id}  ${job.status}  ${(elapsed / 1000).toFixed(1)}s\n  ${job.description}\n  ${workers}`;
+				const reason = job.error ? `\n  Reason: ${job.error}` : "";
+				const results = job.result?.details?.results ?? [];
+				const usage = results.length
+					? `\n  ${formatUsageStats(aggregateResultUsage(results), results.reduce((sum, result) => sum + result.turns, 0))}`
+					: "";
+				return `${job.id}  ${job.status}  ${(elapsed / 1000).toFixed(1)}s\n  ${job.description}\n  ${workers}${reason}${usage}`;
 			});
 			ctx.ui.notify(`Subagent jobs:\n${lines.join("\n")}`, "info");
 		},
@@ -910,12 +906,18 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		latestContext = undefined;
 	});
 
+	pi.on("tool_result", (event) => {
+		if (event.toolName !== "subagent") return;
+		const details = event.details as SubagentDetails | undefined;
+		if (details?.workflowStatus === "failed") return { isError: true };
+	});
+
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
 		description: [
 			"Delegate tasks to specialized agents with isolated context.",
-			"Runs in the background by default and returns a job ID immediately; set background:false to wait synchronously.",
+			"Runs in the background by default and returns a job ID immediately; set background:false to wait synchronously. Background mode is unavailable in print and JSON sessions.",
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
 			"Background write-capable workers can race with main-thread edits; prefer read-only scouts and reviewers.",
 			`Default agent scope is user (${path.join(getAgentDir(), "agents")}); set agentScope to both or project for ${CONFIG_DIR_NAME}/agents.`,
@@ -930,19 +932,35 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			latestContext = ctx;
 			const mode = requestedMode(params);
 			const agentScope: AgentScope = params.agentScope ?? "user";
+			const rejected = (reason: string, rejectedMode: SubagentJobMode = mode ?? "single"): SubagentToolResult => ({
+				content: [{ type: "text", text: reason }],
+				details: {
+					mode: rejectedMode,
+					agentScope,
+					projectAgentsDir: null,
+					workflowStatus: "failed",
+					failureReason: reason,
+					results: [],
+				},
+			});
+
+			if (!canUseAgentScope(agentScope, ctx.isProjectTrusted())) {
+				return rejected("Project-local subagents require a trusted project. Trust the project or use agentScope:user.");
+			}
+
+			const backgroundPolicy = resolveBackgroundPolicy(ctx.mode, params.background);
+			if (!backgroundPolicy.allowed) return rejected(backgroundPolicy.reason!);
+
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			if (!mode) {
 				const available = discovery.agents.map((agent) => `${agent.name} (${agent.source})`).join(", ") || "none";
-				return {
-					content: [{ type: "text", text: `Invalid parameters. Provide exactly one mode. Available agents: ${available}` }],
-					details: { mode: "single", agentScope, projectAgentsDir: discovery.projectAgentsDir, results: [] },
-				};
+				const diagnostic = discovery.diagnostics[0]?.message;
+				return rejected(
+					`Invalid parameters. Provide exactly one mode. Available agents: ${available}${diagnostic ? ` Agent definition warning: ${diagnostic}` : ""}`,
+				);
 			}
 			if (mode === "parallel" && params.tasks!.length > MAX_PARALLEL_TASKS) {
-				return {
-					content: [{ type: "text", text: `Too many parallel tasks (${params.tasks!.length}). Maximum: ${MAX_PARALLEL_TASKS}.` }],
-					details: { mode, agentScope, projectAgentsDir: discovery.projectAgentsDir, results: [] },
-				};
+				return rejected(`Too many parallel tasks (${params.tasks!.length}). Maximum: ${MAX_PARALLEL_TASKS}.`, mode);
 			}
 
 			if ((agentScope === "project" || agentScope === "both") && (params.confirmProjectAgents ?? true) && ctx.hasUI) {
@@ -961,21 +979,34 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					if (!approved) {
 						return {
 							content: [{ type: "text", text: "Cancelled: project-local agents not approved." }],
-							details: { mode, agentScope, projectAgentsDir: discovery.projectAgentsDir, results: [] },
+							details: {
+								mode,
+								agentScope,
+								projectAgentsDir: discovery.projectAgentsDir,
+								workflowStatus: "cancelled",
+								failureReason: "Project-local agents were not approved.",
+								results: [],
+							},
 						};
 					}
 				}
 			}
 
 			const workers = buildWorkers(params, mode);
-			const background = params.background ?? true;
+			const background = backgroundPolicy.background;
+			const resolveModelEffort = (result: SingleResult) => {
+				if (!result.provider || !result.model || !result.effort) return;
+				const model = ctx.modelRegistry.find(result.provider, result.model);
+				const mapped = model?.thinkingLevelMap?.[result.effort];
+				result.modelEffort = typeof mapped === "string" ? mapped : result.effort;
+			};
 			const job = jobs.start({
 				mode,
 				description: jobDescription(workers, mode),
 				workers,
 				notifyOnFinish: background,
 				cancelWhen: background ? undefined : signal,
-				isFailure: resultHasFailure,
+				failureReason: getWorkflowFailureReason,
 				run: (jobSignal, jobId) =>
 					runWorkflow(
 						params,
@@ -987,6 +1018,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 						jobSignal,
 						background ? undefined : onUpdate,
 						(index, status) => jobs.updateWorker(jobId, index, status),
+						resolveModelEffort,
 					),
 			});
 
@@ -998,7 +1030,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 							text: `Started background subagent job ${job.id}. The main agent can continue. Use /subagents to inspect it or /subagent-cancel ${job.id} to cancel it. Warning: write-capable background workers can race with main-thread edits; prefer read-only scouts and reviewers.`,
 						},
 					],
-					details: { mode, agentScope, projectAgentsDir: discovery.projectAgentsDir, results: [] },
+					details: {
+						mode,
+						agentScope,
+						projectAgentsDir: discovery.projectAgentsDir,
+						workflowStatus: "running",
+						results: [],
+					},
 				};
 			}
 
@@ -1026,13 +1064,17 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		},
 
 		renderResult(result, { expanded }, theme) {
-			if (!expanded) return new Container();
 			const details = result.details as SubagentDetails | undefined;
 			if (!details?.results.length) {
 				const content = result.content.find((part) => part.type === "text");
-				return new Text(content?.type === "text" ? content.text : "(no output)", 0, 0);
+				const text = content?.type === "text" ? content.text : "(no output)";
+				return expanded
+					? new HeightLimitedComponent(new Markdown(tailOutputLines(text, EXPANDED_MAX_ROWS), 0, 0, getMarkdownTheme()), {
+							maxRows: EXPANDED_MAX_ROWS,
+						})
+					: new Text(text, 0, 0);
 			}
-			return renderExpandedResult(details, theme);
+			return expanded ? renderExpandedResult(details, theme) : renderCollapsedResult(details, theme);
 		},
 	});
 }

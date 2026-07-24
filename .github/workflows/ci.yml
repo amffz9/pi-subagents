@@ -10,7 +10,10 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -20,4 +23,5 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm pack --dry-run
-      - run: npx pi -e . --list-models > /dev/null
+      - if: runner.os == 'Linux'
+        run: npx pi -e . --list-models > /dev/null
