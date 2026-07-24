@@ -1,4 +1,4 @@
-const MAX_OUTPUT_LINES = 2000;
+export const MAX_OUTPUT_LINES = 2000;
 
 function truncateUtf8Prefix(value: string, byteLimit: number): string {
 	const bytes = Buffer.from(value, "utf8");
@@ -15,15 +15,21 @@ function truncateUtf8Prefix(value: string, byteLimit: number): string {
 }
 
 /** Truncate model-visible text to Pi's standard line and UTF-8 byte limits. */
-export function truncateModelOutput(output: string, byteLimit: number, fullOutputLocation: string): string {
+export function truncateModelOutput(
+	output: string,
+	byteLimit: number,
+	fullOutputLocation: string,
+	lineLimit = MAX_OUTPUT_LINES,
+): string {
+	const normalizedLineLimit = Math.max(3, Math.floor(lineLimit));
 	const lines = output.split("\n");
 	const originalBytes = Buffer.byteLength(output, "utf8");
-	if (lines.length <= MAX_OUTPUT_LINES && originalBytes <= byteLimit) return output;
+	if (lines.length <= normalizedLineLimit && originalBytes <= byteLimit) return output;
 
 	const notice = `[Output truncated from ${lines.length} lines / ${originalBytes} bytes to protect model context. Full output ${fullOutputLocation}.]`;
 	const suffix = `\n\n${notice}`;
 	const contentByteLimit = Math.max(0, byteLimit - Buffer.byteLength(suffix, "utf8"));
-	const truncated = truncateUtf8Prefix(lines.slice(0, MAX_OUTPUT_LINES - 2).join("\n"), contentByteLimit);
+	const truncated = truncateUtf8Prefix(lines.slice(0, Math.max(0, normalizedLineLimit - 2)).join("\n"), contentByteLimit);
 	if (contentByteLimit === 0) return truncateUtf8Prefix(notice, byteLimit);
 	return `${truncated}${suffix}`;
 }

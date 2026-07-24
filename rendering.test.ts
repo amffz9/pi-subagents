@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { HeightLimitedComponent } from "./rendering.ts";
+import { DistributedPreviewComponent, HeightLimitedComponent } from "./rendering.ts";
 
 class Lines implements Component {
 	invalidated = 0;
@@ -19,6 +19,23 @@ class Lines implements Component {
 		this.invalidated++;
 	}
 }
+
+test("distributed previews retain every response tail at narrow widths", () => {
+	const component = new DistributedPreviewComponent(
+		new Lines(["parallel"]),
+		[
+			{ summary: new Lines(["first summary wraps far past width"]), response: new Lines(["first-old", "first-tail"]) },
+			{ summary: new Lines(["second summary wraps far past width"]), response: new Lines(["second-old", "second-tail"]) },
+			{ summary: new Lines(["third summary wraps far past width"]), response: new Lines(["third-old", "third-tail"]) },
+		],
+		8,
+	);
+	const rendered = component.render(12);
+	assert.ok(rendered.length <= 8);
+	assert.ok(rendered.some((line) => line.includes("first-tail")));
+	assert.ok(rendered.some((line) => line.includes("second-tail")));
+	assert.ok(rendered.some((line) => line.includes("third-tail")));
+});
 
 test("height-limited component leaves under-limit output unchanged and forwards invalidation", () => {
 	const child = new Lines(["one", "two"]);

@@ -17,6 +17,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Regression coverage for malformed definitions, lifecycle policy, failure reasons, usage aggregation, capped rendering, chain output, and process-tree cancellation on Linux and Windows.
+- Session-scoped `subagent_result` retrieval with per-worker availability and UTF-8 byte pagination, including access to fast parallel workers while siblings continue.
+
+### Fixed
+
+- Preserve later parallel responses with fair per-worker context budgets and literal chain placeholder substitution.
+- Include nested tool-result usage and routed response-model metadata.
+- Bound failed Windows cancellation and fall back when `taskkill` exits nonzero.
+- Reject invalid configured effort instead of silently downgrading it.
 
 ## [0.1.0] - 2026-07-24
 

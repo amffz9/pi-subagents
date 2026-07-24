@@ -136,6 +136,19 @@ The default `background: true` returns a job ID immediately. Pi receives a compl
 }
 ```
 
+Parallel workers finish independently. The aggregate result includes a bounded excerpt from every worker instead of allowing an early large response to hide later responses. While siblings are still running, the main thread can call `subagent_result` with the returned `jobId` and a one-based `worker` number to retrieve any completed response. Large responses support UTF-8 byte pagination through `offset` and `limit`.
+
+```json
+{
+  "jobId": "sa-example-1",
+  "worker": 2,
+  "offset": 0,
+  "limit": 32768
+}
+```
+
+Omit `worker` to list response availability. Job responses are retained only for the current Pi runtime and may expire as older completed jobs are pruned.
+
 ### Sequential chain
 
 Use `{previous}` to insert the preceding agent's output:
@@ -165,7 +178,7 @@ Each task may set `cwd`. Single mode can set `cwd` at the top level.
 | `/subagents` | Show active and recently completed jobs |
 | `/subagent-cancel <job-id>` | Cancel an active job and its child process tree |
 
-Click or use Pi's tool-expansion keybinding on a completed result to inspect a height-limited preview of the end of each final response, together with its failure reason, actual model, effective/configured thinking effort, and token/cost usage. Internal tool traces are retained as structured details but are not sent back to the main model.
+Click or use Pi's tool-expansion keybinding on a completed result to inspect a height-limited preview that fairly preserves the end of each final response, together with its failure reason, actual model, effective/configured thinking effort, and token/cost usage. Internal tool traces are retained as structured details but are not sent back to the main model.
 
 ## Security and concurrency
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AssistantMessage, Message, Usage } from "@earendil-works/pi-ai";
-import { aggregateUsage, collectUsage, emptyUsage, getFinalOutput, tailOutputLines } from "./results.ts";
+import { aggregateUsage, collectUsage, emptyUsage, getFinalOutput, getResponseModel, tailOutputLines } from "./results.ts";
 
 function usage(overrides: Partial<Usage> = {}): Usage {
 	return {
@@ -81,7 +81,7 @@ test("aggregateUsage handles an empty iterable and absent optional breakdowns", 
 	assert.deepEqual(aggregateUsage(new Set([withoutBreakdowns])), emptyUsage());
 });
 
-test("collectUsage includes only assistant usage and counts assistant turns", () => {
+test("collectUsage includes usage from nested tool results but counts only assistant turns", () => {
 	const messages: Message[] = [
 		{ role: "user", content: "question", timestamp: 0 },
 		assistant([{ type: "text", text: "first" }], usage({ input: 5, output: 2, totalTokens: 7 })),
@@ -90,7 +90,16 @@ test("collectUsage includes only assistant usage and counts assistant turns", ()
 			toolCallId: "call-1",
 			toolName: "tool",
 			content: [{ type: "text", text: "tool output" }],
-			usage: usage({ input: 99, totalTokens: 99 }),
+			usage: usage({
+				input: 99,
+				output: 8,
+				cacheRead: 7,
+				cacheWrite: 6,
+				cacheWrite1h: 5,
+				reasoning: 4,
+				totalTokens: 120,
+				cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 },
+			}),
 			isError: false,
 			timestamp: 0,
 		},
@@ -99,8 +108,22 @@ test("collectUsage includes only assistant usage and counts assistant turns", ()
 
 	assert.deepEqual(collectUsage(messages), {
 		turns: 2,
-		usage: usage({ input: 8, output: 6, totalTokens: 14 }),
+		usage: usage({
+			input: 107,
+			output: 14,
+			cacheRead: 7,
+			cacheWrite: 6,
+			cacheWrite1h: 5,
+			reasoning: 4,
+			totalTokens: 134,
+			cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 },
+		}),
 	});
+});
+
+test("getResponseModel prefers the actual response model", () => {
+	assert.equal(getResponseModel(assistant([], emptyUsage())), "test-model");
+	assert.equal(getResponseModel({ ...assistant([], emptyUsage()), responseModel: "actual-model" }), "actual-model");
 });
 
 test("expanded previews preserve the end of subagent output", () => {

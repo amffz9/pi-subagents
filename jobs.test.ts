@@ -4,6 +4,46 @@ import { SubagentJobManager } from "./jobs.ts";
 
 const worker = { agent: "scout", description: "Inspect code", status: "queued" as const };
 
+test("lifecycle failures can replace a generic cancellation reason", async () => {
+	const manager = new SubagentJobManager<string>();
+	const job = manager.start({
+		mode: "single",
+		description: "cancel",
+		workers: [{ agent: "worker", description: "worker", status: "queued" }],
+		run: async (signal, jobId) => {
+			await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+			manager.setError(jobId, "process-tree termination could not be confirmed");
+			throw new Error("cancelled");
+		},
+	});
+	while (manager.get(job.id)?.status !== "running") await new Promise((resolve) => setTimeout(resolve, 0));
+	await manager.cancel(job.id);
+	assert.equal(manager.get(job.id)?.error, "process-tree termination could not be confirmed");
+});
+
+test("completed worker results are retrievable before sibling workers finish", async () => {
+	let releaseJob!: () => void;
+	const manager = new SubagentJobManager<string, { response: string }>();
+	const job = manager.start({
+		mode: "parallel",
+		description: "parallel",
+		workers: [
+			{ agent: "fast", description: "fast", status: "queued" },
+			{ agent: "slow", description: "slow", status: "queued" },
+		],
+		run: async (_signal, jobId) => {
+			manager.updateWorker(jobId, 0, "completed", { response: "fast answer" });
+			await new Promise<void>((resolve) => (releaseJob = resolve));
+			return "done";
+		},
+	});
+	while (!manager.get(job.id)?.workers[0].result) await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.deepEqual(manager.get(job.id)?.workers[0].result, { response: "fast answer" });
+	assert.equal(manager.get(job.id)?.status, "running");
+	releaseJob();
+	await manager.wait(job.id);
+});
+
 test("start returns immediately and completion is retained", async () => {
 	let finish!: (value: string) => void;
 	const deferred = new Promise<string>((resolve) => {

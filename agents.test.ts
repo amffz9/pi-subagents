@@ -70,20 +70,15 @@ test("tools accepts comma-separated strings and YAML string arrays", () => {
 	});
 });
 
-test("invalid effort is reported as a diagnostic and does not discard the agent", () => {
+test("invalid effort is diagnosed and prevents silently downgraded execution", () => {
 	withAgentDirs((root, userAgentsDir) => {
 		writeAgent(userAgentsDir, "effort.md", "name: effort\ndescription: Invalid effort\neffort: extreme");
-		const warnings: unknown[][] = [];
-		const originalWarn = console.warn;
-		console.warn = (...args: unknown[]) => warnings.push(args);
-		try {
-			const result = discoverAgents(root, "user");
-			assert.equal(result.agents[0].effort, undefined);
-			assert.deepEqual(result.diagnostics.map((diagnostic) => diagnostic.field), ["effort"]);
-		} finally {
-			console.warn = originalWarn;
-		}
-		assert.deepEqual(warnings, []);
+		const result = discoverAgents(root, "user");
+		assert.equal(result.agents.length, 0);
+		assert.deepEqual(
+			result.diagnostics.map((diagnostic) => ({ field: diagnostic.field, agentName: diagnostic.agentName })),
+			[{ field: "effort", agentName: "effort" }],
+		);
 	});
 });
 

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import test from "node:test";
 import subagentExtension from "./index.ts";
 
@@ -47,6 +50,35 @@ test("the registered tool rejects untrusted project agents before discovery", as
 	assert.deepEqual(toolResultHandler({ toolName: "subagent", details: result.details }, context("tui", false)), {
 		isError: true,
 	});
+});
+
+test("invalid configured effort fails explicitly instead of silently using a default", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-policy-"));
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const agentsDir = path.join(root, "agents");
+	fs.mkdirSync(agentsDir, { recursive: true });
+	fs.writeFileSync(
+		path.join(agentsDir, "bad-effort.md"),
+		"---\nname: bad-effort\ndescription: invalid effort\neffort: extreme\n---\nPrompt",
+	);
+	process.env.PI_CODING_AGENT_DIR = root;
+	try {
+		const { tool } = loadExtension();
+		const result = await tool.execute(
+			"call-1",
+			{ agent: "bad-effort", task: "work", background: false },
+			new AbortController().signal,
+			undefined,
+			{ ...context("tui", true), modelRegistry: { find: () => undefined } },
+		);
+		assert.equal(result.details.workflowStatus, "failed");
+		assert.equal(result.details.results[0].failure.kind, "config");
+		assert.match(result.content[0].text, /Invalid effort "extreme"/);
+	} finally {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		fs.rmSync(root, { recursive: true, force: true });
+	}
 });
 
 test("the registered tool rejects background execution in print and JSON modes with a reason", async () => {

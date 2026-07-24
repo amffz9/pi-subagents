@@ -11,16 +11,22 @@ export type AgentEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh
 
 const AGENT_EFFORTS = new Set<AgentEffort>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
-function parseAgentEffort(value: string | undefined, filePath: string, diagnostics: AgentDiagnostic[]): AgentEffort | undefined {
+function parseAgentEffort(
+	value: string | undefined,
+	filePath: string,
+	agentName: string,
+	diagnostics: AgentDiagnostic[],
+): AgentEffort | null | undefined {
 	if (value === undefined) return undefined;
 	if (AGENT_EFFORTS.has(value as AgentEffort)) return value as AgentEffort;
 	diagnostics.push({
 		code: "invalid-field",
 		filePath,
+		agentName,
 		field: "effort",
 		message: `Invalid effort "${value}". Expected one of: ${[...AGENT_EFFORTS].join(", ")}.`,
 	});
-	return undefined;
+	return null;
 }
 
 export interface AgentConfig {
@@ -39,6 +45,7 @@ export type AgentDiagnosticCode = "directory-read-error" | "file-read-error" | "
 export interface AgentDiagnostic {
 	code: AgentDiagnosticCode;
 	filePath: string;
+	agentName?: string;
 	message: string;
 	field?: "name" | "description" | "tools" | "model" | "effort";
 }
@@ -128,13 +135,15 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentLoadRe
 		}
 		const tools = parseTools(fields.tools, filePath, diagnostics);
 		if (tools === null) continue;
+		const effort = parseAgentEffort(fields.effort, filePath, fields.name, diagnostics);
+		if (effort === null) continue;
 
 		agents.push({
 			name: fields.name,
 			description: fields.description,
 			tools,
 			model: fields.model,
-			effort: parseAgentEffort(fields.effort, filePath, diagnostics),
+			effort,
 			systemPrompt: body,
 			source,
 			filePath,

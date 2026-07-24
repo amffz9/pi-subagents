@@ -1,6 +1,6 @@
 import type { StopReason } from "@earendil-works/pi-ai";
 
-export type FailureKind = "unknown-agent" | "spawn" | "exit" | "model" | "cancelled" | "configuration";
+export type FailureKind = "unknown-agent" | "spawn" | "exit" | "model" | "cancelled" | "config";
 
 export interface FailureDetails {
 	kind: FailureKind;

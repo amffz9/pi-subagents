@@ -18,6 +18,7 @@
     "output.ts",
     "process-tree.ts",
     "rendering.ts",
+    "response-pages.ts",
     "results.ts",
     "workflow-content.ts",
     "README.md",

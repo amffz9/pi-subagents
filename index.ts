@@ -26,7 +26,7 @@ import {
 import { Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { canUseAgentScope } from "./access-policy.ts";
-import { type AgentConfig, type AgentEffort, type AgentScope, discoverAgents } from "./agents.ts";
+import { type AgentConfig, type AgentDiagnostic, type AgentEffort, type AgentScope, discoverAgents } from "./agents.ts";
 import {
 	SubagentJobManager,
 	type SubagentJob,
@@ -37,11 +37,19 @@ import {
 import { selectDisplayEffort } from "./effort.ts";
 import { resolveBackgroundPolicy } from "./execution-policy.ts";
 import { type FailureDetails, resolveProcessFailure } from "./failures.ts";
-import { processGroupExists, terminateProcessTree } from "./process-tree.ts";
-import { HeightLimitedComponent } from "./rendering.ts";
-import { aggregateUsage as aggregatePiUsage, emptyUsage, getFinalOutput, tailOutputLines } from "./results.ts";
+import { processGroupExists, scheduleProcessAbortFallback, terminateProcessTree } from "./process-tree.ts";
+import { DistributedPreviewComponent, HeightLimitedComponent } from "./rendering.ts";
+import { formatResponsePageForRetrieval, getResponsePage, MAX_RESPONSE_PAGE_BYTES } from "./response-pages.ts";
+import {
+	aggregateUsage as aggregatePiUsage,
+	collectUsage,
+	emptyUsage,
+	getFinalOutput,
+	getResponseModel,
+	tailOutputLines,
+} from "./results.ts";
 import { truncateModelOutput } from "./output.ts";
-import { formatWorkflowResponse } from "./workflow-content.ts";
+import { formatWorkflowResponse, replacePreviousPlaceholder } from "./workflow-content.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -51,6 +59,8 @@ const COMPLETION_MESSAGE_TYPE = "subagent-completion";
 const STATUS_ID = "subagents";
 const WIDGET_ID = "subagents-running";
 const EXPANDED_MAX_ROWS = 24;
+const RETRIEVAL_FRAMING_RESERVE = 512;
+const RETRIEVAL_RESPONSE_LINE_LIMIT = 1996;
 const CHILD_REPORTER_PATH = fileURLToPath(new URL("./child-reporter.ts", import.meta.url));
 
 interface SingleResult {
@@ -64,8 +74,12 @@ interface SingleResult {
 	stderr: string;
 	usage: Usage;
 	turns: number;
+	/** Actual provider/model reported by the response, including provider routing. */
 	provider?: string;
 	model?: string;
+	/** Runtime-selected model used to resolve model-specific effort mappings. */
+	selectedProvider?: string;
+	selectedModel?: string;
 	requestedModel?: string;
 	requestedEffort?: AgentEffort;
 	effort?: AgentEffort;
@@ -77,6 +91,7 @@ interface SingleResult {
 }
 
 interface SubagentDetails {
+	jobId?: string;
 	mode: SubagentJobMode;
 	agentScope: AgentScope;
 	projectAgentsDir: string | null;
@@ -87,9 +102,22 @@ interface SubagentDetails {
 
 type SubagentToolResult = AgentToolResult<SubagentDetails>;
 
+interface SubagentResponseDetails {
+	jobId: string;
+	worker?: number;
+	status?: SubagentWorkerStatus;
+	byteStart?: number;
+	byteEnd?: number;
+	byteTotal?: number;
+	hasMore?: boolean;
+	isError?: boolean;
+}
+
+type SubagentResponseToolResult = AgentToolResult<SubagentResponseDetails>;
+
 interface CompletionMessageDetails {
 	jobId: string;
-	status: SubagentJob<SubagentToolResult>["status"];
+	status: SubagentJob<SubagentToolResult, SingleResult>["status"];
 	mode: SubagentJobMode;
 	description: string;
 	startedAt: number;
@@ -140,16 +168,20 @@ function getWorkflowFailureReason(result: SubagentToolResult): string | undefine
 	return result.details?.failureReason ?? result.details?.results.find(isFailedResult)?.failure?.message;
 }
 
-function formatWorkflowContent(details: SubagentDetails): string {
+function formatWorkflowContent(details: SubagentDetails, byteLimit = COMPLETION_OUTPUT_CAP): string {
 	return formatWorkflowResponse(
 		details.mode,
-		details.results.map((result) => ({
+		details.results.map((result, index) => ({
 			agent: result.agent,
 			step: result.step,
 			response: getResultOutput(result),
 			failureReason: result.failure?.message,
+			retrievalHint:
+				details.mode === "parallel" && details.jobId
+					? `Full response: call subagent_result with jobId ${details.jobId} and worker ${index + 1}`
+					: undefined,
 		})),
-		COMPLETION_OUTPUT_CAP,
+		byteLimit,
 		details.failureReason,
 	);
 }
@@ -256,6 +288,7 @@ type OnUpdateCallback = (partial: SubagentToolResult) => void;
 async function runSingleAgent(
 	defaultCwd: string,
 	agents: AgentConfig[],
+	diagnostics: AgentDiagnostic[],
 	agentName: string,
 	task: string,
 	description: string,
@@ -263,13 +296,20 @@ async function runSingleAgent(
 	step: number | undefined,
 	signal: AbortSignal,
 	onStart: () => void,
+	onLifecycleFailure: (message: string) => void,
 	onUpdate: OnUpdateCallback | undefined,
 	makeDetails: (results: SingleResult[]) => SubagentDetails,
 ): Promise<SingleResult> {
 	const agent = agents.find((candidate) => candidate.name === agentName);
 	if (!agent) {
+		const diagnostic = diagnostics.find((candidate) => candidate.agentName === agentName);
 		const available = agents.map((candidate) => `"${candidate.name}"`).join(", ") || "none";
-		const message = `Unknown agent: "${agentName}". Available agents: ${available}.`;
+		const discoveryWarning = diagnostics.length
+			? ` ${diagnostics.length} agent definition${diagnostics.length === 1 ? " was" : "s were"} invalid; first warning (${diagnostics[0].filePath}): ${diagnostics[0].message}`
+			: "";
+		const message = diagnostic
+			? `Invalid configuration for agent "${agentName}" (${diagnostic.filePath}): ${diagnostic.message}`
+			: `Unknown agent: "${agentName}". Available agents: ${available}.${discoveryWarning}`;
 		return {
 			agent: agentName,
 			agentSource: "unknown",
@@ -280,7 +320,7 @@ async function runSingleAgent(
 			stderr: message,
 			usage: emptyUsage(),
 			turns: 0,
-			failure: { kind: "unknown-agent", message, exitCode: 1 },
+			failure: { kind: diagnostic ? "config" : "unknown-agent", message, exitCode: 1 },
 			step,
 		};
 	}
@@ -337,30 +377,48 @@ async function runSingleAgent(
 			let metadataBuffer = "";
 			let settled = false;
 			let killTimer: ReturnType<typeof setTimeout> | undefined;
+			let abortFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 			let groupPollTimer: ReturnType<typeof setTimeout> | undefined;
-			let abortDeadline = 0;
+			let windowsTreeTerminationFailed = false;
 
 			const finish = (code: number, exitSignal?: NodeJS.Signals) => {
 				if (settled) return;
 				settled = true;
 				if (killTimer) clearTimeout(killTimer);
+				if (abortFallbackTimer) clearTimeout(abortFallbackTimer);
 				if (groupPollTimer) clearTimeout(groupPollTimer);
 				signal.removeEventListener("abort", abortProcess);
 				resolve({ code, signal: exitSignal });
 			};
 			const waitForAbortedProcessGroup = (code: number, exitSignal?: NodeJS.Signals) => {
-				if (!proc.pid || !processGroupExists(proc.pid) || (abortDeadline > 0 && Date.now() >= abortDeadline)) {
+				const processTreeGone = !proc.pid || !processGroupExists(proc.pid);
+				if (!windowsTreeTerminationFailed && processTreeGone) {
 					finish(code, exitSignal);
 					return;
 				}
 				groupPollTimer = setTimeout(() => waitForAbortedProcessGroup(code, exitSignal), 50);
 			};
+			const terminate = (terminationSignal: NodeJS.Signals) => {
+				if (process.platform === "win32") windowsTreeTerminationFailed = true;
+				terminateProcessTree(proc, terminationSignal, {
+					onTaskkillResult: (succeeded) => {
+						windowsTreeTerminationFailed = !succeeded;
+					},
+				});
+			};
 			const abortProcess = () => {
-				abortDeadline ||= Date.now() + 10_000;
-				terminateProcessTree(proc, "SIGTERM");
+				terminate("SIGTERM");
 				killTimer = setTimeout(() => {
-					if (!settled) terminateProcessTree(proc, "SIGKILL");
+					if (!settled) terminate("SIGKILL");
 				}, 5000);
+				abortFallbackTimer = scheduleProcessAbortFallback(proc, () => {
+					if (!settled) {
+						onLifecycleFailure(
+							"Subagent cancellation timed out after taskkill/process-group and direct SIGKILL attempts; process-tree termination could not be confirmed.",
+						);
+						finish(-1, "SIGKILL");
+					}
+				});
 			};
 			const processLine = (line: string) => {
 				if (!line.trim()) return;
@@ -376,14 +434,20 @@ async function runSingleAgent(
 					if (message.role === "assistant") {
 						currentResult.turns++;
 						currentResult.usage = aggregatePiUsage([currentResult.usage, message.usage]);
+						currentResult.selectedProvider ??= message.provider;
+						currentResult.selectedModel ??= message.model;
 						currentResult.provider = message.provider;
-						currentResult.model = message.model;
+						currentResult.model = getResponseModel(message);
 						currentResult.stopReason = message.stopReason;
 						if (message.errorMessage) currentResult.errorMessage = message.errorMessage;
 					}
 					emitUpdate();
 				} else if (event.type === "tool_result_end" && event.message) {
-					currentResult.messages.push(event.message as Message);
+					const message = event.message as Message;
+					currentResult.messages.push(message);
+					if (message.role === "toolResult" && message.usage) {
+						currentResult.usage = aggregatePiUsage([currentResult.usage, message.usage]);
+					}
 					emitUpdate();
 				}
 			};
@@ -397,8 +461,14 @@ async function runSingleAgent(
 							effort?: AgentEffort;
 						};
 						if (metadata.type !== "subagent-runtime") return;
-						if (metadata.provider) currentResult.provider = metadata.provider;
-						if (metadata.model) currentResult.model = metadata.model;
+						if (metadata.provider) {
+							currentResult.selectedProvider = metadata.provider;
+							currentResult.provider ??= metadata.provider;
+						}
+						if (metadata.model) {
+							currentResult.selectedModel = metadata.model;
+							currentResult.model ??= metadata.model;
+						}
 						if (metadata.effort) currentResult.effort = metadata.effort;
 					} catch {
 						// Ignore malformed optional runtime metadata.
@@ -425,7 +495,7 @@ async function runSingleAgent(
 					if (metadataBuffer.trim()) processMetadataLine(metadataBuffer);
 					const resolvedCode = code ?? 1;
 					const resolvedSignal = exitSignal ?? undefined;
-					if (signal.aborted && proc.pid && processGroupExists(proc.pid)) {
+					if (signal.aborted && (windowsTreeTerminationFailed || (proc.pid && processGroupExists(proc.pid)))) {
 						waitForAbortedProcessGroup(resolvedCode, resolvedSignal);
 					} else {
 						finish(resolvedCode, resolvedSignal);
@@ -445,6 +515,9 @@ async function runSingleAgent(
 
 		currentResult.exitCode = exit.code;
 		currentResult.exitSignal = exit.signal;
+		const collected = collectUsage(currentResult.messages);
+		currentResult.usage = collected.usage;
+		currentResult.turns = collected.turns;
 		if (signal.aborted) throw new Error("Subagent was cancelled");
 		currentResult.failure = resolveProcessFailure({
 			existing: currentResult.failure,
@@ -501,6 +574,17 @@ const SubagentParams = Type.Object({
 
 type SubagentInput = Static<typeof SubagentParams>;
 
+const SubagentResponseParams = Type.Object({
+	jobId: Type.String({ description: "Session-scoped subagent job ID" }),
+	worker: Type.Optional(Type.Integer({ minimum: 1, description: "One-based worker number. Omit to list worker availability." })),
+	offset: Type.Optional(Type.Integer({ minimum: 0, description: "UTF-8 byte offset. Default: 0.", default: 0 })),
+	limit: Type.Optional(
+		Type.Integer({ minimum: 4, maximum: MAX_RESPONSE_PAGE_BYTES, description: "Maximum UTF-8 response bytes to return." }),
+	),
+});
+
+type SubagentResponseInput = Static<typeof SubagentResponseParams>;
+
 function requestedMode(params: SubagentInput): SubagentJobMode | undefined {
 	const modes: SubagentJobMode[] = [];
 	if (params.agent && params.task) modes.push("single");
@@ -509,7 +593,7 @@ function requestedMode(params: SubagentInput): SubagentJobMode | undefined {
 	return modes.length === 1 ? modes[0] : undefined;
 }
 
-function buildWorkers(params: SubagentInput, mode: SubagentJobMode): SubagentWorker[] {
+function buildWorkers(params: SubagentInput, mode: SubagentJobMode): SubagentWorker<SingleResult>[] {
 	if (mode === "single") {
 		return [{ agent: params.agent!, description: oneLineDescription(params.description, params.task!), status: "queued" }];
 	}
@@ -528,7 +612,7 @@ function buildWorkers(params: SubagentInput, mode: SubagentJobMode): SubagentWor
 	}));
 }
 
-function jobDescription(workers: SubagentWorker[], mode: SubagentJobMode): string {
+function jobDescription(workers: SubagentWorker<SingleResult>[], mode: SubagentJobMode): string {
 	if (mode === "single") return `${workers[0].agent} — ${workers[0].description}`;
 	return `${mode} ${workers.length}: ${workers.map((worker) => worker.description).join("; ")}`;
 }
@@ -536,18 +620,22 @@ function jobDescription(workers: SubagentWorker[], mode: SubagentJobMode): strin
 async function runWorkflow(
 	params: SubagentInput,
 	mode: SubagentJobMode,
+	jobId: string,
 	defaultCwd: string,
 	agents: AgentConfig[],
+	diagnostics: AgentDiagnostic[],
 	agentScope: AgentScope,
 	projectAgentsDir: string | null,
 	signal: AbortSignal,
 	onUpdate: OnUpdateCallback | undefined,
-	setWorkerStatus: (index: number, status: SubagentWorkerStatus) => void,
+	setWorkerStatus: (index: number, status: SubagentWorkerStatus, result?: SingleResult) => void,
+	reportLifecycleFailure: (message: string) => void,
 	resolveModelEffort: (result: SingleResult) => void,
 ): Promise<SubagentToolResult> {
 	const makeDetails = (results: SingleResult[]): SubagentDetails => {
 		const failed = results.find(isFailedResult);
 		return {
+			jobId,
 			mode,
 			agentScope,
 			projectAgentsDir,
@@ -563,13 +651,14 @@ async function runWorkflow(
 		for (let index = 0; index < params.chain!.length; index++) {
 			if (signal.aborted) throw new Error("Subagent job was cancelled");
 			const step = params.chain![index];
-			const task = step.task.replace(/\{previous\}/g, previousOutput);
+			const task = replacePreviousPlaceholder(step.task, previousOutput);
 			const description = oneLineDescription(step.description, step.task.replace(/\{previous\}/g, ""));
 			let result: SingleResult;
 			try {
 				result = await runSingleAgent(
 					defaultCwd,
 					agents,
+					diagnostics,
 					step.agent,
 					task,
 					description,
@@ -577,6 +666,7 @@ async function runWorkflow(
 					index + 1,
 					signal,
 					() => setWorkerStatus(index, "running"),
+					reportLifecycleFailure,
 					onUpdate
 						? (partial) => {
 							const current = partial.details?.results[0];
@@ -591,7 +681,7 @@ async function runWorkflow(
 			}
 			resolveModelEffort(result);
 			results.push(result);
-			setWorkerStatus(index, isFailedResult(result) ? "failed" : "completed");
+			setWorkerStatus(index, isFailedResult(result) ? "failed" : "completed", result);
 			if (isFailedResult(result)) {
 				const details = makeDetails(results);
 				return {
@@ -636,6 +726,7 @@ async function runWorkflow(
 				const result = await runSingleAgent(
 					defaultCwd,
 					agents,
+					diagnostics,
 					task.agent,
 					task.task,
 					oneLineDescription(task.description, task.task),
@@ -643,6 +734,7 @@ async function runWorkflow(
 					undefined,
 					signal,
 					() => setWorkerStatus(index, "running"),
+					reportLifecycleFailure,
 					(partial) => {
 						if (partial.details?.results[0]) {
 							allResults[index] = partial.details.results[0];
@@ -653,7 +745,7 @@ async function runWorkflow(
 				);
 				resolveModelEffort(result);
 				allResults[index] = result;
-				setWorkerStatus(index, isFailedResult(result) ? "failed" : "completed");
+				setWorkerStatus(index, isFailedResult(result) ? "failed" : "completed", result);
 				emitUpdate();
 				return result;
 			} catch (error) {
@@ -674,6 +766,7 @@ async function runWorkflow(
 		result = await runSingleAgent(
 			defaultCwd,
 			agents,
+			diagnostics,
 			params.agent!,
 			params.task!,
 			oneLineDescription(params.description, params.task!),
@@ -681,6 +774,7 @@ async function runWorkflow(
 			undefined,
 			signal,
 			() => setWorkerStatus(0, "running"),
+			reportLifecycleFailure,
 			onUpdate,
 			makeDetails,
 		);
@@ -689,7 +783,7 @@ async function runWorkflow(
 		throw error;
 	}
 	resolveModelEffort(result);
-	setWorkerStatus(0, isFailedResult(result) ? "failed" : "completed");
+	setWorkerStatus(0, isFailedResult(result) ? "failed" : "completed", result);
 	const details = makeDetails([result]);
 	return {
 		content: [{ type: "text", text: formatWorkflowContent(details) }],
@@ -732,8 +826,7 @@ function renderCollapsedResult(details: SubagentDetails, theme: any): Text {
 	return new Text(lines.join("\n"), 0, 0);
 }
 
-function renderExpandedResult(details: SubagentDetails, theme: any): HeightLimitedComponent {
-	const container = new Container();
+function renderExpandedResult(details: SubagentDetails, theme: any): DistributedPreviewComponent {
 	const succeeded = details.results.filter((result) => resultState(result) === "completed").length;
 	const running = details.results.filter((result) => resultState(result) === "running").length;
 	const icon = running
@@ -741,29 +834,19 @@ function renderExpandedResult(details: SubagentDetails, theme: any): HeightLimit
 		: succeeded === details.results.length
 			? theme.fg("success", "✓")
 			: theme.fg("error", "✗");
-	container.addChild(
-		new Text(
-			`${icon} ${theme.fg("toolTitle", theme.bold(`subagent ${details.mode}`))} ${theme.fg("accent", running ? `${running} running` : `${succeeded}/${details.results.length} succeeded`)}`,
-			0,
-			0,
-		),
+	const header = new Text(
+		`${icon} ${theme.fg("toolTitle", theme.bold(`subagent ${details.mode}`))} ${theme.fg("accent", running ? `${running} running` : `${succeeded}/${details.results.length} succeeded`)}`,
+		0,
+		0,
 	);
-
-	const outputRowsPerResult = Math.max(
-		1,
-		Math.floor((EXPANDED_MAX_ROWS - 2 - details.results.length) / Math.max(1, details.results.length)),
-	);
-	for (const result of details.results) {
-		container.addChild(new Text(formatResultSummary(result, theme), 0, 0));
+	const entries = details.results.map((result) => {
 		const output = getFinalOutput(result.messages).trim();
-		if (output) container.addChild(new Markdown(tailOutputLines(output, outputRowsPerResult), 0, 0, getMarkdownTheme()));
-	}
-
-	return new HeightLimitedComponent(container, {
-		maxRows: EXPANDED_MAX_ROWS,
-		headerRows: 1,
-		indicator: (clippedRows) => theme.fg("muted", `… ${clippedRows} earlier rendered rows clipped …`),
+		return {
+			summary: new Text(formatResultSummary(result, theme), 0, 0),
+			response: output ? new Markdown(output, 0, 0, getMarkdownTheme()) : undefined,
+		};
 	});
+	return new DistributedPreviewComponent(header, entries, EXPANDED_MAX_ROWS);
 }
 
 export default function subagentExtension(pi: ExtensionAPI): void {
@@ -793,18 +876,21 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		ctx.ui.setStatus(STATUS_ID, `subagents: ${runningWorkers.length}`);
 	};
 
-	const jobs = new SubagentJobManager<SubagentToolResult>({
+	const jobs = new SubagentJobManager<SubagentToolResult, SingleResult>({
 		onChange: updateUi,
 		onFinish: (job) => {
 			if (shuttingDown) return;
-			const responseText = job.result?.content
-				.filter((part): part is { type: "text"; text: string } => part.type === "text")
-				.map((part) => part.text)
-				.join("\n");
+			const prefix = `Subagent background job ${job.id} ${job.status}.\n\n`;
+			const responseText = job.result?.details
+				? formatWorkflowContent(
+						job.result.details,
+						Math.max(0, COMPLETION_OUTPUT_CAP - Buffer.byteLength(prefix, "utf8")),
+					)
+				: undefined;
 			const fullContent = responseText
-				? `Subagent background job ${job.id} ${job.status}.\n\n${responseText}`
+				? `${prefix}${responseText}`
 				: `Subagent background job ${job.id} ${job.status}: ${job.error || "No result was returned."}`;
-			const content = truncateModelOutput(fullContent, COMPLETION_OUTPUT_CAP, "was clipped");
+			const content = truncateModelOutput(fullContent, COMPLETION_OUTPUT_CAP, "is available through subagent_result");
 			pi.sendMessage(
 				{
 					customType: COMPLETION_MESSAGE_TYPE,
@@ -907,9 +993,110 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("tool_result", (event) => {
-		if (event.toolName !== "subagent") return;
-		const details = event.details as SubagentDetails | undefined;
-		if (details?.workflowStatus === "failed") return { isError: true };
+		if (event.toolName === "subagent") {
+			const details = event.details as SubagentDetails | undefined;
+			if (details?.workflowStatus === "failed") return { isError: true };
+		}
+		if (event.toolName === "subagent_result") {
+			const details = event.details as SubagentResponseDetails | undefined;
+			if (details?.isError) return { isError: true };
+		}
+	});
+
+	pi.registerTool({
+		name: "subagent_result",
+		label: "Subagent Result",
+		description:
+			"Retrieve an individual final response from a session-scoped subagent job. Completed workers can be read while sibling parallel workers are still running. Omit worker to list availability; use offset and limit to page large UTF-8 responses.",
+		parameters: SubagentResponseParams,
+		async execute(_toolCallId, params: SubagentResponseInput): Promise<SubagentResponseToolResult> {
+			const job = jobs.get(params.jobId);
+			if (!job) {
+				return {
+					content: [{ type: "text", text: `Unknown or expired subagent job: ${params.jobId}. Use /subagents to list retained jobs.` }],
+					details: { jobId: params.jobId, isError: true },
+				};
+			}
+			if (params.worker === undefined) {
+				const lines = job.workers.map(
+					(worker, index) =>
+						`${index + 1}. ${worker.agent} — ${worker.status}${worker.result ? " (response ready)" : ""}`,
+				);
+				return {
+					content: [{ type: "text", text: `Subagent job ${job.id} is ${job.status}.\n${lines.join("\n")}` }],
+					details: { jobId: job.id },
+				};
+			}
+			const workerIndex = params.worker - 1;
+			const worker = job.workers[workerIndex];
+			if (!worker) {
+				return {
+					content: [{ type: "text", text: `Worker ${params.worker} does not exist in job ${job.id}; expected 1-${job.workers.length}.` }],
+					details: { jobId: job.id, worker: params.worker, isError: true },
+				};
+			}
+			if (!worker.result) {
+				const failed = worker.status === "failed" || worker.status === "cancelled";
+				return {
+					content: [
+						{
+							type: "text",
+							text: failed
+								? `Worker ${params.worker} (${worker.agent}) ${worker.status} without a retained response: ${job.error ?? "no result"}`
+								: `Worker ${params.worker} (${worker.agent}) is ${worker.status}; its response is not ready yet.`,
+						},
+					],
+					details: { jobId: job.id, worker: params.worker, status: worker.status, isError: failed },
+				};
+			}
+			const response = getResultOutput(worker.result);
+			const responseByteLimit = Math.min(
+				params.limit ?? 32 * 1024,
+				MAX_RESPONSE_PAGE_BYTES - RETRIEVAL_FRAMING_RESERVE,
+			);
+			const page = getResponsePage(
+				response,
+				params.offset ?? 0,
+				responseByteLimit,
+				RETRIEVAL_RESPONSE_LINE_LIMIT,
+			);
+			const workerLabel = oneLineDescription(undefined, worker.agent);
+			const content = `${workerLabel} response from job ${job.id}, worker ${params.worker}\n${formatResponsePageForRetrieval(page)}${
+				page.hasMore ? `\n[Retrieve the next page with offset ${page.byteEnd}.]` : ""
+			}`;
+			return {
+				content: [{ type: "text", text: content }],
+				details: {
+					jobId: job.id,
+					worker: params.worker,
+					status: worker.status,
+					byteStart: page.byteStart,
+					byteEnd: page.byteEnd,
+					byteTotal: page.byteTotal,
+					hasMore: page.hasMore,
+				},
+			};
+		},
+		renderCall(args, theme) {
+			const worker = (args as SubagentResponseInput).worker;
+			return new Text(
+				theme.fg("toolTitle", `subagent_result ${(args as SubagentResponseInput).jobId}${worker ? ` worker ${worker}` : ""}`),
+				0,
+				0,
+			);
+		},
+		renderResult(result, { expanded }, theme) {
+			const text = result.content.find((part) => part.type === "text");
+			const content = text?.type === "text" ? text.text : "(no response)";
+			const details = result.details as SubagentResponseDetails | undefined;
+			if (!expanded) {
+				const range = details?.byteStart !== undefined ? ` bytes ${details.byteStart}-${details.byteEnd}/${details.byteTotal}` : "";
+				return new Text(theme.fg(details?.isError ? "error" : "muted", `subagent response${range}`), 0, 0);
+			}
+			return new HeightLimitedComponent(new Markdown(content, 0, 0, getMarkdownTheme()), {
+				maxRows: EXPANDED_MAX_ROWS,
+			});
+		},
 	});
 
 	pi.registerTool({
@@ -919,12 +1106,14 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			"Delegate tasks to specialized agents with isolated context.",
 			"Runs in the background by default and returns a job ID immediately; set background:false to wait synchronously. Background mode is unavailable in print and JSON sessions.",
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
+			"Parallel output reserves context for every worker; use subagent_result with the job ID and worker number to retrieve individual completed responses, including while siblings run.",
 			"Background write-capable workers can race with main-thread edits; prefer read-only scouts and reviewers.",
 			`Default agent scope is user (${path.join(getAgentDir(), "agents")}); set agentScope to both or project for ${CONFIG_DIR_NAME}/agents.`,
 		].join(" "),
 		promptSnippet: "Delegate isolated tasks to background or synchronous subagents",
 		promptGuidelines: [
 			"Prefer read-only scout and reviewer agents for unattended background subagent work; asynchronous write-capable subagents can race with main-thread edits.",
+			"For parallel jobs, use subagent_result to retrieve a completed worker individually when its bounded excerpt is insufficient or siblings are still running.",
 		],
 		parameters: SubagentParams,
 
@@ -995,8 +1184,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			const workers = buildWorkers(params, mode);
 			const background = backgroundPolicy.background;
 			const resolveModelEffort = (result: SingleResult) => {
-				if (!result.provider || !result.model || !result.effort) return;
-				const model = ctx.modelRegistry.find(result.provider, result.model);
+				const provider = result.selectedProvider ?? result.provider;
+				const modelId = result.selectedModel ?? result.model;
+				if (!provider || !modelId || !result.effort) return;
+				const model = ctx.modelRegistry.find(provider, modelId);
 				const mapped = model?.thinkingLevelMap?.[result.effort];
 				result.modelEffort = typeof mapped === "string" ? mapped : result.effort;
 			};
@@ -1011,13 +1202,16 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					runWorkflow(
 						params,
 						mode,
+						jobId,
 						ctx.cwd,
 						discovery.agents,
+						discovery.diagnostics,
 						agentScope,
 						discovery.projectAgentsDir,
 						jobSignal,
 						background ? undefined : onUpdate,
-						(index, status) => jobs.updateWorker(jobId, index, status),
+						(index, status, result) => jobs.updateWorker(jobId, index, status, result),
+						(message) => jobs.setError(jobId, message),
 						resolveModelEffort,
 					),
 			});
@@ -1031,6 +1225,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 						},
 					],
 					details: {
+						jobId: job.id,
 						mode,
 						agentScope,
 						projectAgentsDir: discovery.projectAgentsDir,

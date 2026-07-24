@@ -1,4 +1,4 @@
-import type { Message, Usage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message, Usage } from "@earendil-works/pi-ai";
 
 /** Creates a Usage value whose every reported metric is zero. */
 export function emptyUsage(): Usage {
@@ -34,7 +34,7 @@ export function aggregateUsage(usages: Iterable<Usage>): Usage {
 	return total;
 }
 
-/** Collects usage and the number of completed turns from assistant messages only. */
+/** Collects assistant and tool-execution usage; only assistant messages count as turns. */
 export function collectUsage(messages: Iterable<Message>): { usage: Usage; turns: number } {
 	const usages: Usage[] = [];
 	let turns = 0;
@@ -42,9 +42,16 @@ export function collectUsage(messages: Iterable<Message>): { usage: Usage; turns
 		if (message.role === "assistant") {
 			turns++;
 			usages.push(message.usage);
+		} else if (message.role === "toolResult" && message.usage) {
+			usages.push(message.usage);
 		}
 	}
 	return { usage: aggregateUsage(usages), turns };
+}
+
+/** Returns the model that actually produced an assistant response. */
+export function getResponseModel(message: AssistantMessage): string {
+	return message.responseModel ?? message.model;
 }
 
 /** Returns all text blocks from the most recent assistant message, or an empty string. */
