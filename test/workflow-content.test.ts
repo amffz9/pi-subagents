@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatWorkflowResponse, replacePreviousPlaceholder } from "./workflow-content.ts";
+import { formatWorkflowResponse, replacePreviousPlaceholder } from "../src/workflow-content.ts";
 
 const cap = 50 * 1024;
 

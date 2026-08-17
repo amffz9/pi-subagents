@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resolveProcessFailure, type FailureDetails } from "./failures.ts";
+import { resolveProcessFailure, type FailureDetails } from "../src/failures.ts";
 
 test("model errors retain the provider reason even when the process also exits nonzero", () => {
 	assert.deepEqual(

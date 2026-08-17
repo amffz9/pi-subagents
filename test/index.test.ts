@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { truncateModelOutput } from "./output.ts";
+import { truncateModelOutput } from "../src/output.ts";
 
 test("model output is capped by line count", () => {
 	const output = Array.from({ length: 2500 }, (_, index) => `line ${index + 1}`).join("\n");

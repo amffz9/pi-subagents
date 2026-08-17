@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import subagentExtension from "./index.ts";
+import subagentExtension from "../src/index.ts";
 
 function loadTools(): Map<string, any> {
 	const tools = new Map<string, any>();

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
-import subagentExtension from "./index.ts";
+import subagentExtension from "../src/index.ts";
 
 function loadExtension(): {
 	tool: any;

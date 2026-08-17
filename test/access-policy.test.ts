@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canUseAgentScope, projectScopeRequiresTrust } from "./access-policy.ts";
+import { canUseAgentScope, projectScopeRequiresTrust } from "../src/access-policy.ts";
 
 test("user agents do not require project trust", () => {
 	assert.equal(projectScopeRequiresTrust("user"), false);

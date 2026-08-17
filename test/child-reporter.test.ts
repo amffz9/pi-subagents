@@ -3,8 +3,8 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const cliPath = fileURLToPath(new URL("./node_modules/@earendil-works/pi-coding-agent/dist/cli.js", import.meta.url));
-const reporterPath = fileURLToPath(new URL("./child-reporter.ts", import.meta.url));
+const cliPath = fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/cli.js", import.meta.url));
+const reporterPath = fileURLToPath(new URL("../src/child-reporter.ts", import.meta.url));
 
 test("child reporter emits the effective runtime effort over the metadata pipe", { timeout: 15_000 }, async () => {
 	const child = spawn(

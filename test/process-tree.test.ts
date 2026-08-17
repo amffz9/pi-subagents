@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { scheduleProcessAbortFallback, terminateProcessTree, windowsTaskkillArgs } from "./process-tree.ts";
+import { scheduleProcessAbortFallback, terminateProcessTree, windowsTaskkillArgs } from "../src/process-tree.ts";
 
 function isAlive(pid: number): boolean {
 	try {

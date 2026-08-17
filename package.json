@@ -4,36 +4,24 @@
   "description": "Pi extension for delegating work to isolated background or synchronous subagents",
   "type": "module",
   "exports": {
-    ".": "./index.ts"
+    ".": "./src/index.ts"
   },
   "files": [
-    "index.ts",
-    "access-policy.ts",
-    "agents.ts",
-    "child-reporter.ts",
-    "effort.ts",
-    "execution-policy.ts",
-    "failures.ts",
-    "jobs.ts",
-    "output.ts",
-    "process-tree.ts",
-    "rendering.ts",
-    "response-pages.ts",
-    "results.ts",
-    "workflow-content.ts",
+    "src",
+    "docs",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test *.test.ts",
+    "test": "node --test test/*.test.ts",
     "check": "npm run typecheck && npm test",
     "prepack": "npm run check"
   },
   "pi": {
     "extensions": [
-      "./index.ts"
+      "./src/index.ts"
     ]
   },
   "peerDependencies": {
@@ -61,12 +49,12 @@
     }
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "0.82.0",
-    "@earendil-works/pi-ai": "0.82.0",
-    "@earendil-works/pi-coding-agent": "0.82.0",
-    "@earendil-works/pi-tui": "0.82.0",
+    "@earendil-works/pi-agent-core": "0.84.2",
+    "@earendil-works/pi-ai": "0.84.2",
+    "@earendil-works/pi-coding-agent": "0.84.2",
+    "@earendil-works/pi-tui": "0.84.2",
     "@types/node": "24.12.4",
-    "typebox": "1.1.38",
+    "typebox": "1.3.7",
     "typescript": "5.9.3"
   },
   "keywords": [

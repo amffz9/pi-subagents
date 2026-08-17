@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import subagentExtension from "./index.ts";
-import { emptyUsage } from "./results.ts";
+import subagentExtension from "../src/index.ts";
+import { emptyUsage } from "../src/results.ts";
 
 function registeredTool(): any {
 	let tool: any;

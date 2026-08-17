@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AssistantMessage, Message, Usage } from "@earendil-works/pi-ai";
-import { aggregateUsage, collectUsage, emptyUsage, getFinalOutput, getResponseModel, tailOutputLines } from "./results.ts";
+import { aggregateUsage, collectUsage, emptyUsage, getFinalOutput, getResponseModel, tailOutputLines } from "../src/results.ts";
 
 function usage(overrides: Partial<Usage> = {}): Usage {
 	return {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resolveBackgroundPolicy } from "./execution-policy.ts";
+import { resolveBackgroundPolicy } from "../src/execution-policy.ts";
 
 for (const mode of ["tui", "rpc"] as const) {
 	test(`${mode} keeps background execution asynchronous by default`, () => {

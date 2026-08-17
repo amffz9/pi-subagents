@@ -12,10 +12,11 @@ A [Pi](https://github.com/earendil-works/pi) extension that delegates work to sp
 - Per-agent model, normalized thinking effort, tool, and system-prompt configuration
 - User-level agents by default, with trusted-project opt-in support for project agents
 - Cross-platform process-tree cancellation and per-agent token/cost usage reporting
+- Stable, isolated child session identities for provider prompt-cache reuse
 
 ## Requirements
 
-- Pi with extension package support
+- Pi 0.84.x with extension package support
 - Node.js 22.19 or newer when developing or installing with npm
 - At least one agent definition in `~/.pi/agent/agents/` or `.pi/agents/`
 
@@ -58,7 +59,7 @@ Use `pi install -l .` instead to add the package to the current project's `.pi/s
 pi install npm:@amffz9/pi-subagents
 ```
 
-Pi discovers `index.ts` through the `pi.extensions` manifest in `package.json`; no build step is required.
+Pi discovers `src/index.ts` through the `pi.extensions` manifest in `package.json`; no build step is required.
 
 ## Define agents
 
@@ -106,6 +107,8 @@ Ask Pi naturally, or have it call the `subagent` tool directly.
 ```
 
 The default `background: true` returns a job ID immediately. Pi receives a completion message when the job finishes. Background execution requires a persistent TUI or RPC session; print and JSON sessions reject background calls with instructions to retry using `background: false`.
+
+Each child uses Pi 0.84.x's supported `--no-session --session-id <stable-id>` mode. The deterministic, OpenAI-safe ID is based on its resolved cwd, parent session identity, agent name and prompt, explicit model (when configured), and tools—not its task. An agent without `model` lets the child CLI resolve its own default, so its ID deliberately uses a stable child-default marker rather than claiming the parent model. A temporary directory is used only for an appended system-prompt file and is removed after completion.
 
 ### Synchronous job
 
@@ -175,10 +178,17 @@ Each task may set `cwd`. Single mode can set `cwd` at the top level.
 
 | Command | Purpose |
 | --- | --- |
-| `/subagents` | Show active and recently completed jobs |
+| `/subagents` | Show active/recent jobs and background usage |
+| `/subagent-usage` | Show extension-tracked background token and cost totals |
 | `/subagent-cancel <job-id>` | Cancel an active job and its child process tree |
 
 Click or use Pi's tool-expansion keybinding on a completed result to inspect a height-limited preview that fairly preserves the end of each final response, together with its failure reason, actual model, effective/configured thinking effort, and token/cost usage. Internal tool traces are retained as structured details but are not sent back to the main model.
+
+### Background usage totals
+
+Pi 0.84.2 counts `usage` returned by a tool execution in the parent session. Synchronous subagent calls use that supported path. A background call returns before child usage exists, and its later completion is delivered through `pi.sendMessage()`, whose supported API has no `usage` field.
+
+The extension therefore keeps a separate, session-scoped background ledger. Each background worker is accounted exactly once, including completed workers from failed or cancelled multi-worker jobs. Totals include input, output, cache reads/writes, tokens, and cost; they appear in `/subagents`, `/subagent-usage`, and the status line. Ledger snapshots are persisted as TUI-only custom session entries and restored after reload/resume. They are deliberately not added to Pi's official totals, so synchronous usage is not double-counted.
 
 ## Security and concurrency
 
@@ -193,13 +203,33 @@ npm install
 npm run check
 ```
 
-`npm run check` runs strict TypeScript checking and the Node test suite. Test the extension from the checkout with:
+Development dependencies are pinned to Pi 0.84.2. Pi's host-provided core packages remain wildcard optional peers, as required for Pi packages. Runtime extension code lives in `src/`, tests in `test/`, and design documents in `docs/`. `npm run check` runs strict TypeScript checking and the Node test suite. Test the extension from the checkout with:
 
 ```bash
-pi -e ./index.ts
+pi -e ./src/index.ts
 ```
 
 The package intentionally ships TypeScript source because Pi loads extensions with Jiti.
+
+See [docs/roadmap.md](docs/roadmap.md) for proposed async-only interactive delegation, completion batching, context forks, richer workflows, and persistent agent teams. In particular, it documents the current risk of an early main-agent answer followed by duplicate answers when background completions each trigger a turn.
+
+### Replace a stale global extension copy
+
+This checkout does **not** modify the active legacy copy at `~/.pi/agent/extensions/subagent`. After reviewing and testing this checkout, stop Pi, back up the legacy copy, and install the checkout through Pi's package manager:
+
+```bash
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+active="$HOME/.pi/agent/extensions/subagent"
+backup="$HOME/.pi/agent/extensions/subagent.backup-$(date +%Y%m%d%H%M%S)"
+mv "$active" "$backup"
+if ! pi install .; then
+  mv "$backup" "$active"
+  exit 1
+fi
+```
+
+Then restart Pi and verify the extension before deleting `$backup`. `pi install .` installs only the package's declared files and records it in global settings, avoiding an untracked source-tree copy.
 
 ## Publishing
 

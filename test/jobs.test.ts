@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SubagentJobManager } from "./jobs.ts";
+import { SubagentJobManager } from "../src/jobs.ts";
 
 const worker = { agent: "scout", description: "Inspect code", status: "queued" as const };
 

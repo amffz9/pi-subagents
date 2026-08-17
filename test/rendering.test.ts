@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { DistributedPreviewComponent, HeightLimitedComponent } from "./rendering.ts";
+import { DistributedPreviewComponent, HeightLimitedComponent } from "../src/rendering.ts";
 
 class Lines implements Component {
 	invalidated = 0;

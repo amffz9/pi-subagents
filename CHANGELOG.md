@@ -13,11 +13,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Limit expanded TUI blocks to the end of final agent responses and keep internal traces out of model-visible content.
 - Require project trust before loading project-local agent definitions.
 - Harden agent frontmatter parsing and cross-platform process-tree cancellation.
+- Use deterministic ephemeral child session IDs to enable provider prompt-cache reuse without persisting worker sessions.
+- Organize runtime code, tests, and design documentation under `src/`, `test/`, and `docs/`.
 
 ### Added
 
 - Regression coverage for malformed definitions, lifecycle policy, failure reasons, usage aggregation, capped rendering, chain output, and process-tree cancellation on Linux and Windows.
 - Session-scoped `subagent_result` retrieval with per-worker availability and UTF-8 byte pagination, including access to fast parallel workers while siblings continue.
+- A separately reported, session-persisted background usage ledger with exactly-once worker accounting and `/subagent-usage`.
+- A workflow and persistent-agent-team roadmap covering completion batching, answer ownership, context forks, messaging, budgets, workspace safety, and richer control flow.
 
 ### Fixed
 

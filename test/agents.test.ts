@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
-import { discoverAgents } from "./agents.ts";
+import { discoverAgents } from "../src/agents.ts";
 
 function withAgentDirs(run: (root: string, userAgentsDir: string, projectAgentsDir: string) => void): void {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-agents-"));

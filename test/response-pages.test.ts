@@ -4,7 +4,7 @@ import {
 	formatResponsePageForRetrieval,
 	getResponsePage,
 	MAX_RESPONSE_PAGE_BYTES,
-} from "./response-pages.ts";
+} from "../src/response-pages.ts";
 
 test("getResponsePage reports deterministic UTF-8 byte metadata", () => {
 	const page = getResponsePage("hello world", 6, 5);

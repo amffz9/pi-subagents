@@ -8,7 +8,6 @@
 
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -21,12 +20,16 @@ import {
 	getAgentDir,
 	getMarkdownTheme,
 	keyHint,
-	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { canUseAgentScope } from "./access-policy.ts";
 import { type AgentConfig, type AgentDiagnostic, type AgentEffort, type AgentScope, discoverAgents } from "./agents.ts";
+import {
+	BACKGROUND_USAGE_ENTRY_TYPE,
+	BackgroundUsageLedger,
+	type BackgroundUsageSnapshot,
+} from "./background-usage.ts";
 import {
 	SubagentJobManager,
 	type SubagentJob,
@@ -50,6 +53,8 @@ import {
 } from "./results.ts";
 import { truncateModelOutput } from "./output.ts";
 import { formatWorkflowResponse, replacePreviousPlaceholder } from "./workflow-content.ts";
+import { createWorkerSessionId } from "./worker-session-id.ts";
+import { createTemporaryPromptFile, createWorkerArgs } from "./worker-invocation.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -262,16 +267,6 @@ async function mapWithConcurrencyLimit<TIn, TOut>(
 	return results;
 }
 
-async function writePromptToTempFile(agentName: string, prompt: string): Promise<{ dir: string; filePath: string }> {
-	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
-	const safeName = agentName.replace(/[^\w.-]+/g, "_");
-	const filePath = path.join(dir, `prompt-${safeName}.md`);
-	await withFileMutationQueue(filePath, async () => {
-		await fs.promises.writeFile(filePath, prompt, { encoding: "utf8", mode: 0o600 });
-	});
-	return { dir, filePath };
-}
-
 function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	const currentScript = process.argv[1];
 	const isBunVirtualScript = currentScript?.startsWith("/$bunfs/root/");
@@ -296,9 +291,11 @@ async function runSingleAgent(
 	step: number | undefined,
 	signal: AbortSignal,
 	onStart: () => void,
+	onCancelledResult: (result: SingleResult) => void,
 	onLifecycleFailure: (message: string) => void,
 	onUpdate: OnUpdateCallback | undefined,
 	makeDetails: (results: SingleResult[]) => SubagentDetails,
+	parentSessionId: string | undefined,
 ): Promise<SingleResult> {
 	const agent = agents.find((candidate) => candidate.name === agentName);
 	if (!agent) {
@@ -325,12 +322,16 @@ async function runSingleAgent(
 		};
 	}
 
-	const args = ["--mode", "json", "-p", "--no-session", "--extension", CHILD_REPORTER_PATH];
-	if (agent.model) args.push("--model", agent.model);
-	if (agent.effort) args.push("--thinking", agent.effort);
-	if (agent.tools?.length) args.push("--tools", agent.tools.join(","));
-
-	let tempDir: string | undefined;
+	const workerCwd = cwd ?? defaultCwd;
+	const sessionId = createWorkerSessionId({
+		cwd: workerCwd,
+		parentSessionId,
+		agentName: agent.name,
+		systemPrompt: agent.systemPrompt,
+		model: agent.model,
+		tools: agent.tools,
+	});
+	let promptFile: Awaited<ReturnType<typeof createTemporaryPromptFile>>;
 	const currentResult: SingleResult = {
 		agent: agentName,
 		agentSource: agent.source,
@@ -353,13 +354,17 @@ async function runSingleAgent(
 	};
 
 	try {
-		if (agent.systemPrompt.trim()) {
-			const temp = await writePromptToTempFile(agent.name, agent.systemPrompt);
-			tempDir = temp.dir;
-			args.push("--append-system-prompt", temp.filePath);
-		}
+		promptFile = await createTemporaryPromptFile(agent.name, agent.systemPrompt);
+		const args = createWorkerArgs({
+			sessionId,
+			reporterPath: CHILD_REPORTER_PATH,
+			model: agent.model,
+			effort: agent.effort,
+			tools: agent.tools,
+			promptFile: promptFile?.path,
+			task,
+		});
 		if (signal.aborted) throw new Error("Subagent was aborted");
-		args.push(`Task: ${task}`);
 
 		const releaseProcessSlot = await processSlots.acquire(signal);
 		onStart();
@@ -368,7 +373,7 @@ async function runSingleAgent(
 			exit = await new Promise<{ code: number; signal?: NodeJS.Signals }>((resolve) => {
 				const invocation = getPiInvocation(args);
 				const proc = spawn(invocation.command, invocation.args, {
-					cwd: cwd ?? defaultCwd,
+					cwd: workerCwd,
 					detached: process.platform !== "win32",
 					shell: false,
 					stdio: ["ignore", "pipe", "pipe", "pipe"],
@@ -518,7 +523,16 @@ async function runSingleAgent(
 		const collected = collectUsage(currentResult.messages);
 		currentResult.usage = collected.usage;
 		currentResult.turns = collected.turns;
-		if (signal.aborted) throw new Error("Subagent was cancelled");
+		if (signal.aborted) {
+			currentResult.failure = {
+				kind: "cancelled",
+				message: "Subagent was cancelled",
+				exitCode: exit.code,
+				signal: exit.signal,
+			};
+			onCancelledResult(currentResult);
+			throw new Error("Subagent was cancelled");
+		}
 		currentResult.failure = resolveProcessFailure({
 			existing: currentResult.failure,
 			stopReason: currentResult.stopReason,
@@ -529,11 +543,11 @@ async function runSingleAgent(
 		});
 		return currentResult;
 	} finally {
-		if (tempDir) {
+		if (promptFile) {
 			try {
-				fs.rmSync(tempDir, { recursive: true, force: true });
+				await promptFile.cleanup();
 			} catch {
-				// Best-effort cleanup.
+				// Best-effort cleanup must not hide a child result or failure.
 			}
 		}
 	}
@@ -631,6 +645,7 @@ async function runWorkflow(
 	setWorkerStatus: (index: number, status: SubagentWorkerStatus, result?: SingleResult) => void,
 	reportLifecycleFailure: (message: string) => void,
 	resolveModelEffort: (result: SingleResult) => void,
+	parentSessionId: string | undefined,
 ): Promise<SubagentToolResult> {
 	const makeDetails = (results: SingleResult[]): SubagentDetails => {
 		const failed = results.find(isFailedResult);
@@ -666,6 +681,7 @@ async function runWorkflow(
 					index + 1,
 					signal,
 					() => setWorkerStatus(index, "running"),
+					(cancelled) => setWorkerStatus(index, "cancelled", cancelled),
 					reportLifecycleFailure,
 					onUpdate
 						? (partial) => {
@@ -674,6 +690,7 @@ async function runWorkflow(
 						}
 						: undefined,
 					makeDetails,
+					parentSessionId,
 				);
 			} catch (error) {
 				setWorkerStatus(index, signal.aborted ? "cancelled" : "failed");
@@ -734,6 +751,7 @@ async function runWorkflow(
 					undefined,
 					signal,
 					() => setWorkerStatus(index, "running"),
+					(cancelled) => setWorkerStatus(index, "cancelled", cancelled),
 					reportLifecycleFailure,
 					(partial) => {
 						if (partial.details?.results[0]) {
@@ -742,6 +760,7 @@ async function runWorkflow(
 						}
 					},
 					makeDetails,
+					parentSessionId,
 				);
 				resolveModelEffort(result);
 				allResults[index] = result;
@@ -774,9 +793,11 @@ async function runWorkflow(
 			undefined,
 			signal,
 			() => setWorkerStatus(0, "running"),
+			(cancelled) => setWorkerStatus(0, "cancelled", cancelled),
 			reportLifecycleFailure,
 			onUpdate,
 			makeDetails,
+			parentSessionId,
 		);
 	} catch (error) {
 		setWorkerStatus(0, signal.aborted ? "cancelled" : "failed");
@@ -852,6 +873,12 @@ function renderExpandedResult(details: SubagentDetails, theme: any): Distributed
 export default function subagentExtension(pi: ExtensionAPI): void {
 	let latestContext: ExtensionContext | undefined;
 	let shuttingDown = false;
+	const backgroundUsage = new BackgroundUsageLedger();
+
+	const formatBackgroundUsage = () => {
+		const snapshot = backgroundUsage.snapshot();
+		return `${snapshot.workerCount} worker${snapshot.workerCount === 1 ? "" : "s"} · ${formatUsageStats(snapshot.usage)}`;
+	};
 
 	const updateUi = () => {
 		const ctx = latestContext;
@@ -860,9 +887,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		const runningWorkers = activeJobs.flatMap((job) =>
 			job.workers.filter((worker) => worker.status === "running").map((worker) => ({ job, worker })),
 		);
+		const backgroundSnapshot = backgroundUsage.snapshot();
+		const backgroundStatus = backgroundSnapshot.workerCount
+			? `bg ${formatTokens(backgroundSnapshot.usage.totalTokens)} tok${backgroundSnapshot.usage.cost.total ? ` $${backgroundSnapshot.usage.cost.total.toFixed(4)}` : ""}`
+			: "";
 		if (activeJobs.length === 0) {
 			ctx.ui.setWidget(WIDGET_ID, undefined);
-			ctx.ui.setStatus(STATUS_ID, undefined);
+			ctx.ui.setStatus(STATUS_ID, backgroundStatus ? `subagents: ${backgroundStatus}` : undefined);
 			return;
 		}
 		const lines = [
@@ -873,7 +904,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			lines.push(...activeJobs.map((job) => `  ${job.id} — ${job.status}: ${job.description}`));
 		}
 		ctx.ui.setWidget(WIDGET_ID, lines);
-		ctx.ui.setStatus(STATUS_ID, `subagents: ${runningWorkers.length}`);
+		ctx.ui.setStatus(STATUS_ID, `subagents: ${runningWorkers.length}${backgroundStatus ? ` · ${backgroundStatus}` : ""}`);
 	};
 
 	const jobs = new SubagentJobManager<SubagentToolResult, SingleResult>({
@@ -942,7 +973,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			latestContext = ctx;
 			const allJobs = jobs.list();
 			if (allJobs.length === 0) {
-				ctx.ui.notify("No active or recent subagent jobs.", "info");
+				ctx.ui.notify(`No active or recent subagent jobs.\nBackground usage: ${formatBackgroundUsage()}`, "info");
 				return;
 			}
 			const lines = allJobs.map((job) => {
@@ -955,7 +986,15 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					: "";
 				return `${job.id}  ${job.status}  ${(elapsed / 1000).toFixed(1)}s\n  ${job.description}\n  ${workers}${reason}${usage}`;
 			});
-			ctx.ui.notify(`Subagent jobs:\n${lines.join("\n")}`, "info");
+			ctx.ui.notify(`Subagent jobs:\n${lines.join("\n")}\n\nBackground usage: ${formatBackgroundUsage()}`, "info");
+		},
+	});
+
+	pi.registerCommand("subagent-usage", {
+		description: "Show extension-tracked background subagent usage",
+		handler: async (_args, ctx) => {
+			latestContext = ctx;
+			ctx.ui.notify(`Background subagent usage: ${formatBackgroundUsage()}\nThis is separate from Pi's official session totals.`, "info");
 		},
 	});
 
@@ -981,6 +1020,16 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
 		latestContext = ctx;
 		shuttingDown = false;
+		backgroundUsage.restore(undefined);
+		const entries = ctx.sessionManager.getEntries();
+		for (let index = entries.length - 1; index >= 0; index--) {
+			const entry = entries[index];
+			if (
+				entry.type === "custom" &&
+				entry.customType === BACKGROUND_USAGE_ENTRY_TYPE &&
+				backgroundUsage.restore(entry.data as BackgroundUsageSnapshot | undefined)
+			) break;
+		}
 		updateUi();
 	});
 
@@ -1191,6 +1240,24 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				const mapped = model?.thinkingLevelMap?.[result.effort];
 				result.modelEffort = typeof mapped === "string" ? mapped : result.effort;
 			};
+			const recordBackgroundUsage = (jobId: string, index: number, result: SingleResult | undefined) => {
+				if (
+					!background ||
+					!result ||
+					result.agentSource === "unknown" ||
+					!backgroundUsage.record(`${jobId}:${index + 1}`, result.usage)
+				) return;
+				try {
+					pi.appendEntry(BACKGROUND_USAGE_ENTRY_TYPE, backgroundUsage.snapshot());
+				} catch {
+					// Usage persistence must never change worker/job success.
+				}
+				try {
+					updateUi();
+				} catch {
+					// Usage rendering must never change worker/job success.
+				}
+			};
 			const job = jobs.start({
 				mode,
 				description: jobDescription(workers, mode),
@@ -1210,9 +1277,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 						discovery.projectAgentsDir,
 						jobSignal,
 						background ? undefined : onUpdate,
-						(index, status, result) => jobs.updateWorker(jobId, index, status, result),
+						(index, status, result) => {
+							jobs.updateWorker(jobId, index, status, result);
+							recordBackgroundUsage(jobId, index, result);
+						},
 						(message) => jobs.setError(jobId, message),
 						resolveModelEffort,
+						ctx.sessionManager?.getSessionId?.(),
 					),
 			});
 
