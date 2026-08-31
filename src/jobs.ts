@@ -47,6 +47,24 @@ export interface JobManagerHooks<TResult, TWorkerResult = unknown> {
 	onFinish?: (job: SubagentJob<TResult, TWorkerResult>) => void | Promise<void>;
 }
 
+export interface WaitForJobsOptions {
+	/** "all" waits for every named job; "any" resolves as soon as one finishes. */
+	mode?: "all" | "any";
+	/** Bounded wait. Resolves with timedOut:true rather than rejecting. */
+	timeoutMs: number;
+	/** Cancels the wait (e.g. the user pressed Esc). Does NOT cancel the jobs. */
+	signal?: AbortSignal;
+}
+
+export interface WaitForJobsResult<TResult, TWorkerResult = unknown> {
+	/** Snapshots of every requested job that exists, in the requested order. */
+	jobs: SubagentJob<TResult, TWorkerResult>[];
+	/** Requested IDs that are unknown or already pruned. */
+	missing: string[];
+	timedOut: boolean;
+	aborted: boolean;
+}
+
 const ACTIVE_STATUSES = new Set<SubagentJobStatus>(["queued", "running", "cancelling"]);
 
 /** Manages in-memory subagent jobs for one Pi session runtime. */
@@ -173,6 +191,91 @@ export class SubagentJobManager<TResult, TWorkerResult = unknown> {
 		if (!job) return undefined;
 		await job.completion;
 		return this.publicJob(job);
+	}
+
+	/** Blocks on one or more jobs by id without cancelling or otherwise disturbing them. */
+	async waitFor(
+		jobIds: string[],
+		options: WaitForJobsOptions,
+	): Promise<WaitForJobsResult<TResult, TWorkerResult>> {
+		const mode = options.mode ?? "all";
+		const orderedIds: string[] = [];
+		const seen = new Set<string>();
+		for (const id of jobIds) {
+			if (seen.has(id)) continue;
+			seen.add(id);
+			orderedIds.push(id);
+		}
+
+		const missing: string[] = [];
+		const found: ManagedJob<TResult, TWorkerResult>[] = [];
+		for (const id of orderedIds) {
+			const job = this.jobs.get(id);
+			if (job) found.push(job);
+			else missing.push(id);
+		}
+
+		const snapshot = (timedOut: boolean, aborted: boolean): WaitForJobsResult<TResult, TWorkerResult> => ({
+			jobs: found.map((job) => this.publicJob(job)),
+			missing,
+			timedOut,
+			aborted,
+		});
+
+		if (found.length === 0) return snapshot(false, false);
+
+		// No short-circuit on job.status: status is assigned while the run promise
+		// settles, but the completion hooks that record and deliver the result run
+		// afterwards in the same chain. Returning on status alone would let a
+		// caller observe a "finished" job whose result has not been delivered yet.
+		let timedOut = false;
+		let aborted = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let removeAbortListener: (() => void) | undefined;
+		try {
+			await new Promise<void>((resolve) => {
+				let settled = false;
+				const finish = () => {
+					if (settled) return;
+					settled = true;
+					resolve();
+				};
+
+				// Completion promises already swallow their own errors, but await defensively
+				// so a rejected completion can never propagate out of waitFor.
+				const completions = found.map((job) => job.completion.catch(() => {}));
+				if (mode === "any") {
+					for (const completion of completions) completion.then(finish);
+				} else {
+					Promise.all(completions).then(finish);
+				}
+
+				timer = setTimeout(() => {
+					timedOut = true;
+					finish();
+				}, options.timeoutMs);
+				timer.unref?.();
+
+				if (options.signal) {
+					if (options.signal.aborted) {
+						aborted = true;
+						finish();
+					} else {
+						const onAbort = () => {
+							aborted = true;
+							finish();
+						};
+						options.signal.addEventListener("abort", onAbort, { once: true });
+						removeAbortListener = () => options.signal?.removeEventListener("abort", onAbort);
+					}
+				}
+			});
+		} finally {
+			clearTimeout(timer);
+			removeAbortListener?.();
+		}
+
+		return snapshot(timedOut, aborted);
 	}
 
 	async cancel(

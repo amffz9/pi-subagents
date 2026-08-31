@@ -14,6 +14,21 @@ export function replacePreviousPlaceholder(task: string, previousOutput: string)
 	return task.split("{previous}").join(previousOutput);
 }
 
+/**
+ * Replace `{outputs.<id>}` with a named dependency's output, literally (same
+ * dollar-sequence safety as above). A placeholder naming an id that produced
+ * nothing is left untouched rather than blanked: a task that literally wants
+ * to talk about "{outputs.foo}" keeps its text, and a genuine typo stays
+ * visible in the prompt instead of silently vanishing.
+ */
+export function replaceOutputPlaceholders(task: string, outputs: ReadonlyMap<string, string>): string {
+	let replaced = task;
+	for (const [id, output] of outputs) {
+		replaced = replaced.split(`{outputs.${id}}`).join(output);
+	}
+	return replaced;
+}
+
 function truncateUtf8Prefix(value: string, byteLimit: number): string {
 	const bytes = Buffer.from(value, "utf8");
 	if (bytes.length <= byteLimit) return value;
