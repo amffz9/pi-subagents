@@ -97,7 +97,11 @@ export function renderWorkflowDetailLines(detail: WorkflowDetail | undefined, wo
 	}
 
 	for (const worker of detail.workers) {
-		lines.push(`Worker ${worker.workerId} — ${worker.status}`);
+		// "waiting for supervisor" is derived, not a lifecycle status: the child is
+		// still running and still owns its deadline, so nothing downstream — the
+		// scheduler, budgets, retries, durability — should see a different state.
+		const waiting = worker.pendingQuestions.length ? " — waiting for supervisor" : "";
+		lines.push(`Worker ${worker.workerId} — ${worker.status}${waiting}`);
 		if (worker.attempts.length) {
 			const attempts = worker.attempts.map((a) => `#${a.attempt} ${a.status}${a.detail ? ` (${a.detail})` : ""}`).join(", ");
 			lines.push(`  Attempts: ${attempts}`);
@@ -105,7 +109,9 @@ export function renderWorkflowDetailLines(detail: WorkflowDetail | undefined, wo
 		lines.push(`  Usage: ${formatUsage(worker.usage)}`);
 		if (worker.pendingQuestions.length) {
 			lines.push("  Pending questions:");
-			for (const q of worker.pendingQuestions) lines.push(`    - ${q.text}`);
+			// The id is what both /subagent-answer and subagent_answer take, so it
+			// belongs on screen next to the question itself.
+			for (const q of worker.pendingQuestions) lines.push(`    - [${q.questionId}] ${q.text}`);
 		}
 		if (worker.lastOutputPreview.length) {
 			lines.push("  Last output:");

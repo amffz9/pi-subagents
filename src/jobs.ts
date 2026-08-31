@@ -54,6 +54,13 @@ export interface WaitForJobsOptions {
 	timeoutMs: number;
 	/** Cancels the wait (e.g. the user pressed Esc). Does NOT cancel the jobs. */
 	signal?: AbortSignal;
+	/**
+	 * An outside event that should end the wait early — today, a worker blocking
+	 * on a question for its supervisor. Like a timeout it only ends the *wait*:
+	 * the jobs keep running, and the caller is expected to act and wait again.
+	 * Kept generic here so the job manager needs no notion of what woke it.
+	 */
+	wakeWhen?: Promise<unknown>;
 }
 
 export interface WaitForJobsResult<TResult, TWorkerResult = unknown> {
@@ -63,6 +70,8 @@ export interface WaitForJobsResult<TResult, TWorkerResult = unknown> {
 	missing: string[];
 	timedOut: boolean;
 	aborted: boolean;
+	/** The wait ended because `wakeWhen` resolved, not because the jobs finished. */
+	woken: boolean;
 }
 
 const ACTIVE_STATUSES = new Set<SubagentJobStatus>(["queued", "running", "cancelling"]);
@@ -215,11 +224,12 @@ export class SubagentJobManager<TResult, TWorkerResult = unknown> {
 			else missing.push(id);
 		}
 
-		const snapshot = (timedOut: boolean, aborted: boolean): WaitForJobsResult<TResult, TWorkerResult> => ({
+		const snapshot = (timedOut: boolean, aborted: boolean, woken = false): WaitForJobsResult<TResult, TWorkerResult> => ({
 			jobs: found.map((job) => this.publicJob(job)),
 			missing,
 			timedOut,
 			aborted,
+			woken,
 		});
 
 		if (found.length === 0) return snapshot(false, false);
@@ -230,6 +240,7 @@ export class SubagentJobManager<TResult, TWorkerResult = unknown> {
 		// caller observe a "finished" job whose result has not been delivered yet.
 		let timedOut = false;
 		let aborted = false;
+		let woken = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let removeAbortListener: (() => void) | undefined;
 		try {
@@ -249,6 +260,16 @@ export class SubagentJobManager<TResult, TWorkerResult = unknown> {
 				} else {
 					Promise.all(completions).then(finish);
 				}
+
+				// A rejected wake signal must never take the wait down with it: the
+				// jobs are unaffected either way, so treat it as "nothing woke us".
+				options.wakeWhen?.then(
+					() => {
+						woken = true;
+						finish();
+					},
+					() => {},
+				);
 
 				timer = setTimeout(() => {
 					timedOut = true;
@@ -275,7 +296,7 @@ export class SubagentJobManager<TResult, TWorkerResult = unknown> {
 			removeAbortListener?.();
 		}
 
-		return snapshot(timedOut, aborted);
+		return snapshot(timedOut, aborted, woken);
 	}
 
 	async cancel(

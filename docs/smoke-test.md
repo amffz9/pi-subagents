@@ -159,16 +159,20 @@ multi-file review with `maxCostUsd` set very low, e.g. `0.01`).
 
 ### 9. Worker asks a question
 
-Say: *"Delegate to smoke-asker: it should ask me whether to use approach A or
-approach B before proceeding."*
+Say: *"Delegate to smoke-asker in the background: it should ask whether to use
+approach A or approach B. Wait for it, answer its question yourself, and report
+what it concluded."*
 
-- **Watch for:** a notification carrying the worker's question and a
-  `/subagent-answer <question-id> …` hint. Answer it:
-  `/subagent-answer <id> use approach B`.
-- **Then:** the worker's final response should say it was told to take approach
-  B — proving the answer reached the running child.
+- **Watch for:** the agent's `subagent_wait` returning within seconds — not at
+  its timeout — with the question and its id; the agent then calling
+  `subagent_answer` and waiting again; the worker's final response saying it was
+  told to take approach B. **No human command, and no copied question id.**
+- **Then the human path:** run it again and answer with
+  `/subagent-answer <id> use approach B` from the notification instead. Both must
+  work, and answering twice must report that the first answer already won.
 - **Regression looks like:** the worker reporting that `ask_supervisor` was not
-  available, or the answer never arriving (worker runs to its deadline).
+  available; the wait sitting until its timeout instead of waking; or the agent
+  emitting a literal `<question-id>` because it could not see the real one.
 
 ### 10. Persistent worker
 

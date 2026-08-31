@@ -57,9 +57,11 @@ import {
 	DEFAULT_WAIT_TIMEOUT_MS,
 	SubagentParams,
 	SubagentResponseParams,
+	SubagentAnswerParams,
 	SubagentSendParams,
 	SubagentStopParams,
 	SubagentWaitParams,
+	type SubagentAnswerInput,
 	type SubagentSendInput,
 	type SubagentStopInput,
 	type SubagentInput,
@@ -128,11 +130,21 @@ interface SessionEntryLike {
 	message?: unknown;
 }
 
+interface PendingQuestionDetail {
+	questionId: string;
+	jobId: string;
+	/** One-based, matching how workers are addressed everywhere else in the tool surface. */
+	worker: number;
+	text: string;
+}
+
 interface SubagentWaitDetails {
 	jobIds: string[];
 	missing: string[];
 	timedOut: boolean;
 	aborted: boolean;
+	/** Workers blocked asking their supervisor; answer them with subagent_answer. */
+	pendingQuestions?: PendingQuestionDetail[];
 }
 
 type SubagentWaitToolResult = AgentToolResult<SubagentWaitDetails>;
@@ -274,9 +286,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					text: question.text,
 				});
 				latestContext?.ui.notify(
-					`Subagent ${entry.jobId} worker ${entry.workerIndex + 1} asks: ${question.text}\nAnswer with /subagent-answer ${question.id} <text>`,
+					`Subagent ${entry.jobId} worker ${entry.workerIndex + 1} asks: ${question.text}\nAnswer with /subagent-answer ${question.id} <text>, or let the agent answer it with subagent_answer.`,
 					"warning",
 				);
+				// Wake any wait covering this job, so a supervising agent learns about
+				// the question now rather than when its wait times out.
+				notifyQuestionWaiters(entry.jobId);
 			}
 		}
 		syncOverlay();
@@ -311,6 +326,130 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		for (const [id, entry] of [...pendingQuestions]) {
 			if (entry.jobId === jobId) pendingQuestions.delete(id);
 		}
+	};
+
+	/**
+	 * Waits that should end as soon as one of their jobs blocks on a question.
+	 *
+	 * Without this a supervising agent could only discover a question by timing
+	 * out, and the worker would sit on its deadline in the meantime. The waiter
+	 * only ends the *wait* — the worker keeps running, waiting for its answer.
+	 */
+	const questionWaiters = new Set<{ jobIds: Set<string>; wake: () => void }>();
+
+	const waitForQuestion = (jobIds: readonly string[]): { promise: Promise<void>; cancel: () => void } => {
+		const wanted = new Set(jobIds);
+		let waiter: { jobIds: Set<string>; wake: () => void } | undefined;
+		const promise = new Promise<void>((resolve) => {
+			// A question that arrived before this wait started still counts: a model
+			// that answers one and waits again must not block on the next one.
+			for (const entry of pendingQuestions.values()) {
+				if (wanted.has(entry.jobId)) {
+					resolve();
+					return;
+				}
+			}
+			waiter = { jobIds: wanted, wake: resolve };
+			questionWaiters.add(waiter);
+		});
+		return { promise, cancel: () => (waiter ? void questionWaiters.delete(waiter) : undefined) };
+	};
+
+	const notifyQuestionWaiters = (jobId: string) => {
+		for (const waiter of [...questionWaiters]) {
+			if (!waiter.jobIds.has(jobId)) continue;
+			questionWaiters.delete(waiter);
+			waiter.wake();
+		}
+	};
+
+	interface AnswerOutcome {
+		answered: boolean;
+		questionId?: string;
+		message: string;
+	}
+
+	/**
+	 * The one place an answer is resolved and delivered, shared by the
+	 * model-facing tool and the human-facing command so the two cannot drift.
+	 *
+	 * Removing the question from the pending map before delivering makes the
+	 * first answer win: a second caller racing the first finds nothing pending
+	 * and is told so, rather than writing a second answer file nobody reads.
+	 */
+	const answerPendingQuestion = (input: { jobId?: string; questionId?: string; text: string }): AnswerOutcome => {
+		const candidates = [...pendingQuestions.entries()].filter(
+			([id, entry]) =>
+				(input.jobId === undefined || entry.jobId === input.jobId) &&
+				(input.questionId === undefined || id === input.questionId),
+		);
+
+		if (candidates.length === 0) {
+			const scope = input.questionId
+				? `question ${input.questionId}${input.jobId ? ` on job ${input.jobId}` : ""}`
+				: input.jobId
+					? `job ${input.jobId}`
+					: "any job";
+			const open = [...pendingQuestions.entries()]
+				.map(([id, entry]) => `${id} (job ${entry.jobId}, worker ${entry.workerIndex + 1})`)
+				.join(", ");
+			return {
+				answered: false,
+				message: `Nothing is waiting on an answer for ${scope}; it may already have been answered, or the worker may have stopped.${open ? ` Still waiting: ${open}.` : ""}`,
+			};
+		}
+		if (candidates.length > 1) {
+			const listed = candidates
+				.map(([id, entry]) => `  ${id} — worker ${entry.workerIndex + 1}: ${entry.question.text}`)
+				.join("\n");
+			return {
+				answered: false,
+				message: `Several workers are waiting; name one with questionId.\n${listed}`,
+			};
+		}
+
+		const [questionId, pending] = candidates[0];
+		pendingQuestions.delete(questionId);
+		const entry = channels.get(`${pending.jobId}:${pending.workerIndex}`);
+		if (!entry?.channel.answer(questionId, input.text)) {
+			return {
+				answered: false,
+				questionId,
+				message: `Could not deliver the answer to ${questionId}; the worker may have already stopped.`,
+			};
+		}
+		projection.workerQuestionResolved({
+			workflowId: pending.jobId,
+			workerId: `${pending.workerIndex + 1}:worker`,
+			questionId,
+		});
+		syncOverlay();
+		return {
+			answered: true,
+			questionId,
+			message: `Answered ${questionId} (job ${pending.jobId}, worker ${pending.workerIndex + 1}). The worker has resumed; wait for it again to collect its result.`,
+		};
+	};
+
+	/** Why a specific running worker has made no progress, when the reason is that it is blocked asking. */
+	const workerQuestionNote = (jobId: string, worker: number): string => {
+		const blocked = [...pendingQuestions.entries()].find(
+			([, entry]) => entry.jobId === jobId && entry.workerIndex === worker - 1,
+		);
+		if (!blocked) return "";
+		const [questionId, entry] = blocked;
+		return ` It is waiting for its supervisor — question ${questionId}: ${entry.question.text} Answer it with subagent_answer to let it continue.`;
+	};
+
+	/** Pending questions for a set of jobs, rendered for a model that is waiting on them. */
+	const describePendingQuestions = (jobIds: readonly string[]): string[] => {
+		const wanted = new Set(jobIds);
+		return [...pendingQuestions.entries()]
+			.filter(([, entry]) => wanted.has(entry.jobId))
+			.map(
+				([id, entry]) =>
+					`Job ${entry.jobId} worker ${entry.workerIndex + 1} is waiting for its supervisor.\nQuestion ${id}: ${entry.question.text}\nAnswer it with subagent_answer (jobId ${entry.jobId}, questionId ${id}), then wait again.`,
+			);
 	};
 
 	/**
@@ -601,7 +740,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					.join("\n");
 				ctx.ui.notify(
 					waiting
-						? `Usage: /subagent-answer <question-id> <text>\n\nWaiting questions:\n${waiting}`
+						? `Usage: /subagent-answer <question-id> <text>\n\nWaiting questions:\n${waiting}\n\nThe agent can also answer these itself with the subagent_answer tool.`
 						: "No subagent is waiting on an answer.",
 					"info",
 				);
@@ -609,25 +748,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			}
 			const questionId = trimmed.slice(0, separator);
 			const text = trimmed.slice(separator + 1).trim();
-			const pending = pendingQuestions.get(questionId);
-			if (!pending) {
-				ctx.ui.notify(`No subagent is waiting on question ${questionId}.`, "warning");
-				return;
-			}
-			const entry = channels.get(`${pending.jobId}:${pending.workerIndex}`);
-			if (!entry?.channel.answer(questionId, text)) {
-				ctx.ui.notify(`Could not deliver the answer to ${questionId}; the worker may have already stopped.`, "warning");
-				pendingQuestions.delete(questionId);
-				return;
-			}
-			pendingQuestions.delete(questionId);
-			projection.workerQuestionResolved({
-				workflowId: pending.jobId,
-				workerId: `${pending.workerIndex + 1}:worker`,
-				questionId,
-			});
-			syncOverlay();
-			ctx.ui.notify(`Answered ${questionId}.`, "info");
+			const outcome = answerPendingQuestion({ questionId, text });
+			ctx.ui.notify(
+				outcome.answered ? `Answered ${outcome.questionId}.` : outcome.message,
+				outcome.answered ? "info" : "warning",
+			);
 		},
 	});
 
@@ -869,7 +994,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 							type: "text",
 							text: failed
 								? `Worker ${params.worker} (${worker.agent}) ${worker.status} without a retained response: ${job.error ?? "no result"}`
-								: `Worker ${params.worker} (${worker.agent}) is ${worker.status}; its response is not ready yet.`,
+								: `Worker ${params.worker} (${worker.agent}) is ${worker.status}; its response is not ready yet.${workerQuestionNote(job.id, params.worker!)}`,
 						},
 					],
 					details: { jobId: job.id, worker: params.worker, status: worker.status, isError: failed },
@@ -1019,6 +1144,31 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerTool({
+		name: "subagent_answer",
+		label: "Subagent Answer",
+		description:
+			"Answer a delegated worker that is blocked asking its supervisor a question. subagent_wait returns as soon as a worker asks, so the usual loop is: wait, answer, wait again. The worker resumes with the answer and keeps its context.",
+		promptSnippet: "Answer a subagent's blocking question",
+		promptGuidelines: [
+			"When subagent_wait reports a worker waiting for its supervisor, answer it with subagent_answer and then wait again; the worker is blocked until you do, and will fail on its deadline if you leave it.",
+			"Answer from what the delegating request actually established. If the answer genuinely requires the user, ask the user rather than guessing on their behalf.",
+		],
+		parameters: SubagentAnswerParams,
+		async execute(_toolCallId, params: SubagentAnswerInput, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
+			latestContext = ctx;
+			const outcome = answerPendingQuestion({ jobId: params.jobId, questionId: params.questionId, text: params.text });
+			return {
+				content: [{ type: "text", text: outcome.message }],
+				details: { jobId: params.jobId, questionId: outcome.questionId, answered: outcome.answered },
+			};
+		},
+		renderCall(args, theme) {
+			const input = args as SubagentAnswerInput;
+			return new Text(theme.fg("toolTitle", `subagent_answer ${input.questionId ?? input.jobId}`), 0, 0);
+		},
+	});
+
+	pi.registerTool({
 		name: "subagent_stop",
 		label: "Subagent Stop",
 		description:
@@ -1056,11 +1206,21 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					details: { jobIds: [], missing: [], timedOut: false, aborted: false },
 				};
 			}
-			const outcome = await jobs.waitFor(requested, {
-				mode: params.mode ?? "all",
-				timeoutMs: params.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-				signal,
-			});
+			// A worker blocked on a question ends the wait immediately: it cannot make
+			// progress until it is answered, and its deadline is running.
+			const question = waitForQuestion(requested);
+			let outcome: Awaited<ReturnType<typeof jobs.waitFor>>;
+			try {
+				outcome = await jobs.waitFor(requested, {
+					mode: params.mode ?? "all",
+					timeoutMs: params.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+					signal,
+					wakeWhen: question.promise,
+				});
+			} finally {
+				question.cancel();
+			}
+			const questions = describePendingQuestions(requested);
 			const perJobLimit = Math.max(1024, Math.floor(COMPLETION_OUTPUT_CAP / Math.max(1, outcome.jobs.length)));
 			const sections = outcome.jobs.map((job) => {
 				const header = `Job ${job.id} (${job.mode}) is ${job.status}.`;
@@ -1070,7 +1230,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					.join("\n");
 				return `${header}${job.error ? ` Reason: ${job.error}` : ""}\n${workers}`;
 			});
-			const notes: string[] = [];
+			const notes: string[] = [...questions];
+			if (outcome.woken && questions.length === 0) {
+				// The asking worker stopped between the wake and this line.
+				notes.push("A worker asked a question, but it is no longer waiting for an answer.");
+			}
 			if (outcome.timedOut) {
 				notes.push("The wait timed out; the jobs below are still running. Call subagent_wait again to keep waiting.");
 			}
@@ -1084,6 +1248,14 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					missing: outcome.missing,
 					timedOut: outcome.timedOut,
 					aborted: outcome.aborted,
+					pendingQuestions: [...pendingQuestions.entries()]
+						.filter(([, entry]) => requested.includes(entry.jobId))
+						.map(([id, entry]) => ({
+							questionId: id,
+							jobId: entry.jobId,
+							worker: entry.workerIndex + 1,
+							text: entry.question.text,
+						})),
 				},
 			};
 		},

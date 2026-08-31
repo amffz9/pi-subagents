@@ -204,6 +204,19 @@ export const SubagentSendParams = Type.Object({
 
 export type SubagentSendInput = Static<typeof SubagentSendParams>;
 
+export const SubagentAnswerParams = Type.Object({
+	jobId: Type.String({ description: "Job whose worker is waiting on an answer" }),
+	questionId: Type.Optional(
+		Type.String({
+			description:
+				"Which question to answer. Optional when the job has exactly one worker waiting; required when several are, and the tool will list them rather than guess.",
+		}),
+	),
+	text: Type.String({ description: "The answer to deliver to the waiting worker" }),
+});
+
+export type SubagentAnswerInput = Static<typeof SubagentAnswerParams>;
+
 export const SubagentStopParams = Type.Object({
 	jobId: Type.String({ description: "Job whose persistent workers should be stopped" }),
 });

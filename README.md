@@ -15,7 +15,7 @@ A [Pi](https://github.com/earendil-works/pi) extension that delegates work to sp
 - Stable, isolated child session identities for provider prompt-cache reuse
 - Isolated child processes with per-worker wall-clock deadlines and bounded stderr/message/chain-output retention
 - Persistent workers (`keepAlive`) that stay alive between prompts, continued with `subagent_send`
-- A worker ask/answer channel, so a delegated agent can ask the supervising session a blocking question
+- A worker ask/answer channel: a delegated agent can ask a blocking question, and either the main agent or the user can answer it
 - Opt-in git worktree isolation for parallel writers, with a confirmed compare-and-swap apply
 - Task dependencies with named outputs, quorum/partial success, bounded retries, and user-controlled per-role model routing
 - A `/subagents` overlay over a bounded, redacted read model, with a text fallback where there is no TUI
@@ -276,7 +276,17 @@ Call `subagent_stop` with the job id when you are done — a persistent worker's
 
 ### Asking the supervising session a question
 
-A delegated agent can call `ask_supervisor` to ask a blocking question when its task is genuinely ambiguous. The question surfaces as a notification, and you answer it with `/subagent-answer <question-id> <text>`, which delivers the reply into the still-running child.
+A delegated agent can call `ask_supervisor` to ask a blocking question when its task is genuinely ambiguous. Either the main agent or you can answer it.
+
+For the main agent, `subagent_wait` returns as soon as a worker asks — it does not wait for the timeout — carrying the question and its id into context. The loop is: wait, answer with `subagent_answer`, wait again.
+
+```json
+{ "jobId": "sa-example-1", "questionId": "14nr-1", "text": "use approach B" }
+```
+
+`questionId` is optional when the job has exactly one worker waiting; when several are, the tool lists them rather than guessing. For you, `/subagent-answer <question-id> <text>` does the same thing from the TUI, and the question also appears in `/subagents` with its id. Both paths share one implementation, and the first answer wins — a second one is told the question is already answered rather than writing a reply nobody reads.
+
+A worker blocked this way is still running and still owns its deadline, so "waiting for supervisor" is shown as derived state rather than a worker status; nothing downstream treats it as finished. Note that a **synchronous** job (`background: false`) blocks the main agent inside the tool call, so only you can answer that one.
 
 Each worker gets a private channel directory; questions and answers are size-capped and bounded in number. Pi's `--tools` allowlist covers extension tools, so an agent that restricts its `tools` gets `ask_supervisor` added to its allowlist automatically. An agent configured with `tools: []` runs with `--no-tools`, which disables every tool including this one, so it gets no channel and is told so rather than waiting on an answer that could never arrive.
 
