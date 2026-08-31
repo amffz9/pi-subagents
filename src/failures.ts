@@ -1,6 +1,16 @@
 import type { StopReason } from "@earendil-works/pi-ai";
 
-export type FailureKind = "unknown-agent" | "spawn" | "exit" | "model" | "cancelled" | "config";
+export type FailureKind =
+	| "unknown-agent"
+	| "spawn"
+	| "exit"
+	| "model"
+	| "cancelled"
+	| "config"
+	| "timeout"
+	| "budget"
+	/** Never ran: a task it declared `needs` on failed, so its input never existed. */
+	| "dependency";
 
 export interface FailureDetails {
 	kind: FailureKind;

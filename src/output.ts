@@ -14,6 +14,26 @@ function truncateUtf8Prefix(value: string, byteLimit: number): string {
 	return "";
 }
 
+/**
+ * Append to a rolling tail, discarding the oldest bytes past the budget.
+ * Child stderr is unbounded, so it is retained as a diagnostic tail instead.
+ */
+export function appendBoundedTail(existing: string, chunk: string, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	const combined = existing + chunk;
+	const bytes = Buffer.from(combined, "utf8");
+	if (bytes.length <= maxBytes) return combined;
+	const decoder = new TextDecoder("utf-8", { fatal: true });
+	for (let start = bytes.length - maxBytes; start < bytes.length; start++) {
+		try {
+			return decoder.decode(bytes.subarray(start));
+		} catch {
+			// Advance past a partial UTF-8 code point left at the cut.
+		}
+	}
+	return "";
+}
+
 /** Truncate model-visible text to Pi's standard line and UTF-8 byte limits. */
 export function truncateModelOutput(
 	output: string,

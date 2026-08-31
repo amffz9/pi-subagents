@@ -9,6 +9,8 @@ export interface WorkerSessionConfig {
 	/** Explicit agent model, if configured. */
 	model?: string;
 	tools?: string[];
+	/** Whether this worker was given the ask/answer channel, which adds a tool. */
+	askChannel?: boolean;
 }
 
 /**
@@ -26,7 +28,14 @@ export function createWorkerSessionId(config: WorkerSessionConfig): string {
 		// its own default in the child process, which is not necessarily the
 		// parent's active model and cannot be known before launching the child.
 		model: config.model === undefined ? { kind: "child-default" } : { kind: "explicit", value: config.model },
-		tools: config.tools ?? [],
+		// An absent tool list lets Pi enable its defaults in the child; an empty
+		// list explicitly grants none. Those are different children and must not
+		// share a provider prompt cache.
+		tools: config.tools === undefined ? { kind: "child-default" } : { kind: "explicit", value: config.tools },
+		// The ask channel adds ask_supervisor to the child's toolset, so two
+		// otherwise-identical workers with and without it are different children
+		// and must not share a provider prompt cache.
+		askChannel: config.askChannel === true,
 	});
 	const digest = createHash("sha256").update(identity).digest("base64url");
 	return `pi-sa-${digest}`;

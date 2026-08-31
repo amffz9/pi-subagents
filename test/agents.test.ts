@@ -70,6 +70,26 @@ test("tools accepts comma-separated strings and YAML string arrays", () => {
 	});
 });
 
+test("tools distinguishes absent, explicitly empty, and invalid", () => {
+	withAgentDirs((root, userAgentsDir) => {
+		writeAgent(userAgentsDir, "absent.md", "name: absent\ndescription: No tools field");
+		writeAgent(userAgentsDir, "empty-array.md", "name: empty-array\ndescription: Empty array tools\ntools: []");
+		writeAgent(userAgentsDir, "empty-string.md", 'name: empty-string\ndescription: Empty string tools\ntools: ""');
+		writeAgent(userAgentsDir, "invalid.md", "name: invalid\ndescription: Invalid tools\ntools: 42");
+
+		const result = discoverAgents(root, "user");
+
+		assert.equal(result.agents.find((agent) => agent.name === "absent")?.tools, undefined);
+		assert.deepEqual(result.agents.find((agent) => agent.name === "empty-array")?.tools, []);
+		assert.deepEqual(result.agents.find((agent) => agent.name === "empty-string")?.tools, []);
+		assert.equal(result.agents.some((agent) => agent.name === "invalid"), false);
+		assert.deepEqual(
+			result.diagnostics.map((diagnostic) => ({ field: diagnostic.field, agentName: diagnostic.agentName })),
+			[{ field: "tools", agentName: undefined }],
+		);
+	});
+});
+
 test("invalid effort is diagnosed and prevents silently downgraded execution", () => {
 	withAgentDirs((root, userAgentsDir) => {
 		writeAgent(userAgentsDir, "effort.md", "name: effort\ndescription: Invalid effort\neffort: extreme");

@@ -72,8 +72,10 @@ function parseTools(value: unknown, filePath: string, diagnostics: AgentDiagnost
 		diagnostics.push({ code: "invalid-field", filePath, field: "tools", message: "Tools must be a comma-separated string or an array of strings." });
 		return null;
 	}
-	const normalized = tools.map((tool) => tool.trim()).filter(Boolean);
-	return normalized.length > 0 ? normalized : undefined;
+	// An explicitly empty list (`tools: []` / `tools: ""`) is preserved as [], not
+	// upgraded to undefined: that distinction is what tells the worker to launch
+	// with no tools at all instead of falling back to Pi's full default toolset.
+	return tools.map((tool) => tool.trim()).filter(Boolean);
 }
 
 function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentLoadResult {
