@@ -6,13 +6,8 @@
  * agent. Set background: false for the synchronous fallback.
  */
 
-import { spawn } from "node:child_process";
-import * as fs from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { Message, StopReason, Usage } from "@earendil-works/pi-ai";
-import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	CONFIG_DIR_NAME,
 	type ExtensionAPI,
@@ -22,9 +17,8 @@ import {
 	keyHint,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Text } from "@earendil-works/pi-tui";
-import { Type, type Static } from "typebox";
 import { canUseAgentScope } from "./access-policy.ts";
-import { type AgentConfig, type AgentDiagnostic, type AgentEffort, type AgentScope, discoverAgents } from "./agents.ts";
+import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 import {
 	BACKGROUND_USAGE_ENTRY_TYPE,
 	BackgroundUsageLedger,
@@ -34,78 +28,66 @@ import {
 	SubagentJobManager,
 	type SubagentJob,
 	type SubagentJobMode,
-	type SubagentWorker,
 	type SubagentWorkerStatus,
 } from "./jobs.ts";
 import { selectDisplayEffort } from "./effort.ts";
 import { resolveBackgroundPolicy } from "./execution-policy.ts";
-import { type FailureDetails, resolveProcessFailure } from "./failures.ts";
-import { processGroupExists, scheduleProcessAbortFallback, terminateProcessTree } from "./process-tree.ts";
 import { DistributedPreviewComponent, HeightLimitedComponent } from "./rendering.ts";
 import { formatResponsePageForRetrieval, getResponsePage, MAX_RESPONSE_PAGE_BYTES } from "./response-pages.ts";
-import {
-	aggregateUsage as aggregatePiUsage,
-	collectUsage,
-	emptyUsage,
-	getFinalOutput,
-	getResponseModel,
-	tailOutputLines,
-} from "./results.ts";
+import { getFinalOutput, tailOutputLines } from "./results.ts";
 import { truncateModelOutput } from "./output.ts";
-import { formatWorkflowResponse, replacePreviousPlaceholder } from "./workflow-content.ts";
-import { createWorkerSessionId } from "./worker-session-id.ts";
-import { createTemporaryPromptFile, createWorkerArgs } from "./worker-invocation.ts";
+import { parseBudgetSpec } from "./budgets.ts";
+import { loadSettings } from "./settings.ts";
+import { DurableStore, restoreState } from "./store.ts";
+import { CompletionOutbox } from "./outbox.ts";
+import { CompletionCoordinator, type FinishedWorkflow } from "./completion-coordinator.ts";
+import { reapLeases } from "./process-lease.ts";
+import { reapWorktreesFor, resolveRepoRoot } from "./workspace/worktree.ts";
+import { DashboardProjection } from "./dashboard/projection.ts";
+import { SupervisorChannel, type ChannelQuestion } from "./supervisor-channel.ts";
+import { RpcWorkerTransport } from "./transports/rpc.ts";
+import { createSubagentsOverlay, renderTextFallback, type SubagentsOverlayComponent } from "./dashboard/overlay.ts";
+import { isTerminalWorkflow, type SubagentsState, type WorkerRecord } from "./state.ts";
+import {
+	buildResultSummaries,
+	type BoundedResultSummary,
+	type CompletionPolicy,
+} from "./completion-message.ts";
+import {
+	DEFAULT_WAIT_TIMEOUT_MS,
+	SubagentParams,
+	SubagentResponseParams,
+	SubagentSendParams,
+	SubagentStopParams,
+	SubagentWaitParams,
+	type SubagentSendInput,
+	type SubagentStopInput,
+	type SubagentInput,
+	type SubagentResponseInput,
+	type SubagentWaitInput,
+} from "./tool-params.ts";
+import { buildWorkers, jobDescription, requestedMode, runWorkflow } from "./workflow-manager.ts";
+import {
+	aggregateResultUsage,
+	COMPLETION_OUTPUT_CAP,
+	formatTokens,
+	formatUsageStats,
+	formatWorkflowContent,
+	getResultOutput,
+	getWorkflowFailureReason,
+	isFailedResult,
+	MAX_PARALLEL_TASKS,
+	oneLineDescription,
+	type SingleResult,
+	type SubagentDetails,
+	type SubagentToolResult,
+} from "./workflow-types.ts";
 
-const MAX_PARALLEL_TASKS = 8;
-const MAX_CONCURRENCY = 4;
-const COMPLETION_OUTPUT_CAP = 50 * 1024;
-const DESCRIPTION_LIMIT = 80;
 const COMPLETION_MESSAGE_TYPE = "subagent-completion";
 const STATUS_ID = "subagents";
-const WIDGET_ID = "subagents-running";
 const EXPANDED_MAX_ROWS = 24;
 const RETRIEVAL_FRAMING_RESERVE = 512;
 const RETRIEVAL_RESPONSE_LINE_LIMIT = 1996;
-const CHILD_REPORTER_PATH = fileURLToPath(new URL("./child-reporter.ts", import.meta.url));
-
-interface SingleResult {
-	agent: string;
-	agentSource: "user" | "project" | "unknown";
-	task: string;
-	description: string;
-	exitCode: number;
-	exitSignal?: NodeJS.Signals;
-	messages: Message[];
-	stderr: string;
-	usage: Usage;
-	turns: number;
-	/** Actual provider/model reported by the response, including provider routing. */
-	provider?: string;
-	model?: string;
-	/** Runtime-selected model used to resolve model-specific effort mappings. */
-	selectedProvider?: string;
-	selectedModel?: string;
-	requestedModel?: string;
-	requestedEffort?: AgentEffort;
-	effort?: AgentEffort;
-	modelEffort?: string;
-	stopReason?: StopReason;
-	errorMessage?: string;
-	failure?: FailureDetails;
-	step?: number;
-}
-
-interface SubagentDetails {
-	jobId?: string;
-	mode: SubagentJobMode;
-	agentScope: AgentScope;
-	projectAgentsDir: string | null;
-	workflowStatus: "running" | "completed" | "failed" | "cancelled";
-	failureReason?: string;
-	results: SingleResult[];
-}
-
-type SubagentToolResult = AgentToolResult<SubagentDetails>;
 
 interface SubagentResponseDetails {
 	jobId: string;
@@ -121,697 +103,39 @@ interface SubagentResponseDetails {
 type SubagentResponseToolResult = AgentToolResult<SubagentResponseDetails>;
 
 interface CompletionMessageDetails {
+	/** Delivery dedupe key: reconciled against the transcript after a reload. */
+	packetId: string;
 	jobId: string;
 	status: SubagentJob<SubagentToolResult, SingleResult>["status"];
 	mode: SubagentJobMode;
 	description: string;
 	startedAt: number;
 	finishedAt?: number;
-	result?: SubagentDetails;
+	/**
+	 * Bounded per-worker excerpts. Message details persist verbatim into the
+	 * session file, so full child transcripts are deliberately absent here and
+	 * stay in memory behind subagent_result.
+	 */
+	summaries: BoundedResultSummary[];
 	error?: string;
 }
 
-function oneLineDescription(description: string | undefined, task: string): string {
-	const source = description?.trim() || task;
-	const oneLine = source.replace(/\s+/g, " ").trim() || "Delegated task";
-	return oneLine.length > DESCRIPTION_LIMIT ? `${oneLine.slice(0, DESCRIPTION_LIMIT - 1).trimEnd()}…` : oneLine;
+/** The subset of a Pi session entry this extension reads back. */
+interface SessionEntryLike {
+	type?: string;
+	customType?: string;
+	data?: unknown;
+	message?: unknown;
 }
 
-function formatTokens(count: number): string {
-	if (count < 1000) return count.toString();
-	if (count < 10000) return `${(count / 1000).toFixed(1)}k`;
-	if (count < 1000000) return `${Math.round(count / 1000)}k`;
-	return `${(count / 1000000).toFixed(1)}M`;
+interface SubagentWaitDetails {
+	jobIds: string[];
+	missing: string[];
+	timedOut: boolean;
+	aborted: boolean;
 }
 
-function formatUsageStats(usage: Usage, turns = 0, model?: string, effort?: string): string {
-	const parts: string[] = [];
-	if (turns) parts.push(`${turns} turn${turns > 1 ? "s" : ""}`);
-	parts.push(`↑${formatTokens(usage.input)}`, `↓${formatTokens(usage.output)}`);
-	if (usage.cacheRead) parts.push(`R${formatTokens(usage.cacheRead)}`);
-	if (usage.cacheWrite) parts.push(`W${formatTokens(usage.cacheWrite)}`);
-	parts.push(`tok:${formatTokens(usage.totalTokens)}`);
-	if (usage.cost.total) parts.push(`$${usage.cost.total.toFixed(4)}`);
-	if (model) parts.push(effort ? `${model}:${effort}` : model);
-	else if (effort) parts.push(`effort:${effort}`);
-	return parts.join(" ");
-}
-
-function aggregateResultUsage(results: SingleResult[]): Usage {
-	return aggregatePiUsage(results.map((result) => result.usage));
-}
-
-function isFailedResult(result: SingleResult): boolean {
-	return result.failure !== undefined;
-}
-
-function getResultOutput(result: SingleResult): string {
-	return getFinalOutput(result.messages) || (result.failure ? result.failure.message : "(no output)");
-}
-
-function getWorkflowFailureReason(result: SubagentToolResult): string | undefined {
-	return result.details?.failureReason ?? result.details?.results.find(isFailedResult)?.failure?.message;
-}
-
-function formatWorkflowContent(details: SubagentDetails, byteLimit = COMPLETION_OUTPUT_CAP): string {
-	return formatWorkflowResponse(
-		details.mode,
-		details.results.map((result, index) => ({
-			agent: result.agent,
-			step: result.step,
-			response: getResultOutput(result),
-			failureReason: result.failure?.message,
-			retrievalHint:
-				details.mode === "parallel" && details.jobId
-					? `Full response: call subagent_result with jobId ${details.jobId} and worker ${index + 1}`
-					: undefined,
-		})),
-		byteLimit,
-		details.failureReason,
-	);
-}
-
-class AbortableSemaphore {
-	private active = 0;
-	private readonly limit: number;
-	private readonly waiters: Array<{
-		signal: AbortSignal;
-		resolve: (release: () => void) => void;
-		reject: (error: Error) => void;
-		onAbort: () => void;
-	}> = [];
-
-	constructor(limit: number) {
-		this.limit = limit;
-	}
-
-	async acquire(signal: AbortSignal): Promise<() => void> {
-		if (signal.aborted) throw new Error("Subagent job was cancelled");
-		if (this.active < this.limit) {
-			this.active++;
-			return this.makeRelease();
-		}
-		return new Promise<() => void>((resolve, reject) => {
-			const waiter = {
-				signal,
-				resolve,
-				reject,
-				onAbort: () => {
-					const index = this.waiters.indexOf(waiter);
-					if (index >= 0) this.waiters.splice(index, 1);
-					reject(new Error("Subagent job was cancelled"));
-				},
-			};
-			signal.addEventListener("abort", waiter.onAbort, { once: true });
-			this.waiters.push(waiter);
-		});
-	}
-
-	private makeRelease(): () => void {
-		let released = false;
-		return () => {
-			if (released) return;
-			released = true;
-			while (this.waiters.length) {
-				const waiter = this.waiters.shift()!;
-				waiter.signal.removeEventListener("abort", waiter.onAbort);
-				if (waiter.signal.aborted) continue;
-				waiter.resolve(this.makeRelease());
-				return;
-			}
-			this.active--;
-		};
-	}
-}
-
-const processSlots = new AbortableSemaphore(MAX_CONCURRENCY);
-
-async function mapWithConcurrencyLimit<TIn, TOut>(
-	items: TIn[],
-	concurrency: number,
-	fn: (item: TIn, index: number) => Promise<TOut>,
-): Promise<TOut[]> {
-	if (items.length === 0) return [];
-	const results: TOut[] = new Array(items.length);
-	let nextIndex = 0;
-	const workers = new Array(Math.max(1, Math.min(concurrency, items.length))).fill(null).map(async () => {
-		while (true) {
-			const index = nextIndex++;
-			if (index >= items.length) return;
-			results[index] = await fn(items[index], index);
-		}
-	});
-	const settled = await Promise.allSettled(workers);
-	const rejected = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
-	if (rejected) throw rejected.reason;
-	return results;
-}
-
-function getPiInvocation(args: string[]): { command: string; args: string[] } {
-	const currentScript = process.argv[1];
-	const isBunVirtualScript = currentScript?.startsWith("/$bunfs/root/");
-	if (currentScript && !isBunVirtualScript && fs.existsSync(currentScript)) {
-		return { command: process.execPath, args: [currentScript, ...args] };
-	}
-	const execName = path.basename(process.execPath).toLowerCase();
-	if (!/^(node|bun)(\.exe)?$/.test(execName)) return { command: process.execPath, args };
-	return { command: "pi", args };
-}
-
-type OnUpdateCallback = (partial: SubagentToolResult) => void;
-
-async function runSingleAgent(
-	defaultCwd: string,
-	agents: AgentConfig[],
-	diagnostics: AgentDiagnostic[],
-	agentName: string,
-	task: string,
-	description: string,
-	cwd: string | undefined,
-	step: number | undefined,
-	signal: AbortSignal,
-	onStart: () => void,
-	onCancelledResult: (result: SingleResult) => void,
-	onLifecycleFailure: (message: string) => void,
-	onUpdate: OnUpdateCallback | undefined,
-	makeDetails: (results: SingleResult[]) => SubagentDetails,
-	parentSessionId: string | undefined,
-): Promise<SingleResult> {
-	const agent = agents.find((candidate) => candidate.name === agentName);
-	if (!agent) {
-		const diagnostic = diagnostics.find((candidate) => candidate.agentName === agentName);
-		const available = agents.map((candidate) => `"${candidate.name}"`).join(", ") || "none";
-		const discoveryWarning = diagnostics.length
-			? ` ${diagnostics.length} agent definition${diagnostics.length === 1 ? " was" : "s were"} invalid; first warning (${diagnostics[0].filePath}): ${diagnostics[0].message}`
-			: "";
-		const message = diagnostic
-			? `Invalid configuration for agent "${agentName}" (${diagnostic.filePath}): ${diagnostic.message}`
-			: `Unknown agent: "${agentName}". Available agents: ${available}.${discoveryWarning}`;
-		return {
-			agent: agentName,
-			agentSource: "unknown",
-			task,
-			description,
-			exitCode: 1,
-			messages: [],
-			stderr: message,
-			usage: emptyUsage(),
-			turns: 0,
-			failure: { kind: diagnostic ? "config" : "unknown-agent", message, exitCode: 1 },
-			step,
-		};
-	}
-
-	const workerCwd = cwd ?? defaultCwd;
-	const sessionId = createWorkerSessionId({
-		cwd: workerCwd,
-		parentSessionId,
-		agentName: agent.name,
-		systemPrompt: agent.systemPrompt,
-		model: agent.model,
-		tools: agent.tools,
-	});
-	let promptFile: Awaited<ReturnType<typeof createTemporaryPromptFile>>;
-	const currentResult: SingleResult = {
-		agent: agentName,
-		agentSource: agent.source,
-		task,
-		description,
-		exitCode: -1,
-		messages: [],
-		stderr: "",
-		usage: emptyUsage(),
-		turns: 0,
-		requestedModel: agent.model,
-		requestedEffort: agent.effort,
-		step,
-	};
-	const emitUpdate = () => {
-		onUpdate?.({
-			content: [{ type: "text", text: getFinalOutput(currentResult.messages) || "(running...)" }],
-			details: makeDetails([currentResult]),
-		});
-	};
-
-	try {
-		promptFile = await createTemporaryPromptFile(agent.name, agent.systemPrompt);
-		const args = createWorkerArgs({
-			sessionId,
-			reporterPath: CHILD_REPORTER_PATH,
-			model: agent.model,
-			effort: agent.effort,
-			tools: agent.tools,
-			promptFile: promptFile?.path,
-			task,
-		});
-		if (signal.aborted) throw new Error("Subagent was aborted");
-
-		const releaseProcessSlot = await processSlots.acquire(signal);
-		onStart();
-		let exit: { code: number; signal?: NodeJS.Signals };
-		try {
-			exit = await new Promise<{ code: number; signal?: NodeJS.Signals }>((resolve) => {
-				const invocation = getPiInvocation(args);
-				const proc = spawn(invocation.command, invocation.args, {
-					cwd: workerCwd,
-					detached: process.platform !== "win32",
-					shell: false,
-					stdio: ["ignore", "pipe", "pipe", "pipe"],
-				});
-			let buffer = "";
-			let metadataBuffer = "";
-			let settled = false;
-			let killTimer: ReturnType<typeof setTimeout> | undefined;
-			let abortFallbackTimer: ReturnType<typeof setTimeout> | undefined;
-			let groupPollTimer: ReturnType<typeof setTimeout> | undefined;
-			let windowsTreeTerminationFailed = false;
-
-			const finish = (code: number, exitSignal?: NodeJS.Signals) => {
-				if (settled) return;
-				settled = true;
-				if (killTimer) clearTimeout(killTimer);
-				if (abortFallbackTimer) clearTimeout(abortFallbackTimer);
-				if (groupPollTimer) clearTimeout(groupPollTimer);
-				signal.removeEventListener("abort", abortProcess);
-				resolve({ code, signal: exitSignal });
-			};
-			const waitForAbortedProcessGroup = (code: number, exitSignal?: NodeJS.Signals) => {
-				const processTreeGone = !proc.pid || !processGroupExists(proc.pid);
-				if (!windowsTreeTerminationFailed && processTreeGone) {
-					finish(code, exitSignal);
-					return;
-				}
-				groupPollTimer = setTimeout(() => waitForAbortedProcessGroup(code, exitSignal), 50);
-			};
-			const terminate = (terminationSignal: NodeJS.Signals) => {
-				if (process.platform === "win32") windowsTreeTerminationFailed = true;
-				terminateProcessTree(proc, terminationSignal, {
-					onTaskkillResult: (succeeded) => {
-						windowsTreeTerminationFailed = !succeeded;
-					},
-				});
-			};
-			const abortProcess = () => {
-				terminate("SIGTERM");
-				killTimer = setTimeout(() => {
-					if (!settled) terminate("SIGKILL");
-				}, 5000);
-				abortFallbackTimer = scheduleProcessAbortFallback(proc, () => {
-					if (!settled) {
-						onLifecycleFailure(
-							"Subagent cancellation timed out after taskkill/process-group and direct SIGKILL attempts; process-tree termination could not be confirmed.",
-						);
-						finish(-1, "SIGKILL");
-					}
-				});
-			};
-			const processLine = (line: string) => {
-				if (!line.trim()) return;
-				let event: any;
-				try {
-					event = JSON.parse(line);
-				} catch {
-					return;
-				}
-				if (event.type === "message_end" && event.message) {
-					const message = event.message as Message;
-					currentResult.messages.push(message);
-					if (message.role === "assistant") {
-						currentResult.turns++;
-						currentResult.usage = aggregatePiUsage([currentResult.usage, message.usage]);
-						currentResult.selectedProvider ??= message.provider;
-						currentResult.selectedModel ??= message.model;
-						currentResult.provider = message.provider;
-						currentResult.model = getResponseModel(message);
-						currentResult.stopReason = message.stopReason;
-						if (message.errorMessage) currentResult.errorMessage = message.errorMessage;
-					}
-					emitUpdate();
-				} else if (event.type === "tool_result_end" && event.message) {
-					const message = event.message as Message;
-					currentResult.messages.push(message);
-					if (message.role === "toolResult" && message.usage) {
-						currentResult.usage = aggregatePiUsage([currentResult.usage, message.usage]);
-					}
-					emitUpdate();
-				}
-			};
-
-				const processMetadataLine = (line: string) => {
-					try {
-						const metadata = JSON.parse(line) as {
-							type?: string;
-							provider?: string;
-							model?: string;
-							effort?: AgentEffort;
-						};
-						if (metadata.type !== "subagent-runtime") return;
-						if (metadata.provider) {
-							currentResult.selectedProvider = metadata.provider;
-							currentResult.provider ??= metadata.provider;
-						}
-						if (metadata.model) {
-							currentResult.selectedModel = metadata.model;
-							currentResult.model ??= metadata.model;
-						}
-						if (metadata.effort) currentResult.effort = metadata.effort;
-					} catch {
-						// Ignore malformed optional runtime metadata.
-					}
-				};
-
-				proc.stdout?.on("data", (data) => {
-					buffer += data.toString();
-					const lines = buffer.split("\n");
-					buffer = lines.pop() || "";
-					for (const line of lines) processLine(line);
-				});
-				proc.stderr?.on("data", (data) => {
-					currentResult.stderr += data.toString();
-				});
-				proc.stdio[3]?.on("data", (data) => {
-					metadataBuffer += data.toString();
-					const lines = metadataBuffer.split("\n");
-					metadataBuffer = lines.pop() || "";
-					for (const line of lines) processMetadataLine(line);
-				});
-				proc.on("close", (code, exitSignal) => {
-					if (buffer.trim()) processLine(buffer);
-					if (metadataBuffer.trim()) processMetadataLine(metadataBuffer);
-					const resolvedCode = code ?? 1;
-					const resolvedSignal = exitSignal ?? undefined;
-					if (signal.aborted && (windowsTreeTerminationFailed || (proc.pid && processGroupExists(proc.pid)))) {
-						waitForAbortedProcessGroup(resolvedCode, resolvedSignal);
-					} else {
-						finish(resolvedCode, resolvedSignal);
-					}
-				});
-				proc.on("error", (error) => {
-					currentResult.stderr += `${error.message}\n`;
-					currentResult.failure = { kind: "spawn", message: `Failed to start subagent: ${error.message}` };
-					finish(1);
-				});
-				signal.addEventListener("abort", abortProcess, { once: true });
-				if (signal.aborted) abortProcess();
-			});
-		} finally {
-			releaseProcessSlot();
-		}
-
-		currentResult.exitCode = exit.code;
-		currentResult.exitSignal = exit.signal;
-		const collected = collectUsage(currentResult.messages);
-		currentResult.usage = collected.usage;
-		currentResult.turns = collected.turns;
-		if (signal.aborted) {
-			currentResult.failure = {
-				kind: "cancelled",
-				message: "Subagent was cancelled",
-				exitCode: exit.code,
-				signal: exit.signal,
-			};
-			onCancelledResult(currentResult);
-			throw new Error("Subagent was cancelled");
-		}
-		currentResult.failure = resolveProcessFailure({
-			existing: currentResult.failure,
-			stopReason: currentResult.stopReason,
-			errorMessage: currentResult.errorMessage,
-			exitCode: exit.code,
-			signal: exit.signal,
-			stderr: currentResult.stderr,
-		});
-		return currentResult;
-	} finally {
-		if (promptFile) {
-			try {
-				await promptFile.cleanup();
-			} catch {
-				// Best-effort cleanup must not hide a child result or failure.
-			}
-		}
-	}
-}
-
-const TaskItem = Type.Object({
-	agent: Type.String({ description: "Name of the agent to invoke" }),
-	task: Type.String({ description: "Task to delegate to the agent" }),
-	description: Type.Optional(Type.String({ description: "Concise one-line task description" })),
-	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
-});
-
-const ChainItem = Type.Object({
-	agent: Type.String({ description: "Name of the agent to invoke" }),
-	task: Type.String({ description: "Task with optional {previous} placeholder for prior output" }),
-	description: Type.Optional(Type.String({ description: "Concise one-line step description" })),
-	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
-});
-
-const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
-	description: 'Which agent directories to use. Default: "user". Use "both" to include project-local agents.',
-	default: "user",
-});
-
-const SubagentParams = Type.Object({
-	agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
-	task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
-	description: Type.Optional(Type.String({ description: "Concise one-line description (single mode)" })),
-	tasks: Type.Optional(Type.Array(TaskItem, { description: "Parallel tasks" })),
-	chain: Type.Optional(Type.Array(ChainItem, { description: "Sequential chain steps" })),
-	background: Type.Optional(Type.Boolean({ description: "Run asynchronously. Default: true.", default: true })),
-	agentScope: Type.Optional(AgentScopeSchema),
-	confirmProjectAgents: Type.Optional(
-		Type.Boolean({ description: "Prompt before running project-local agents. Default: true.", default: true }),
-	),
-	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
-});
-
-type SubagentInput = Static<typeof SubagentParams>;
-
-const SubagentResponseParams = Type.Object({
-	jobId: Type.String({ description: "Session-scoped subagent job ID" }),
-	worker: Type.Optional(Type.Integer({ minimum: 1, description: "One-based worker number. Omit to list worker availability." })),
-	offset: Type.Optional(Type.Integer({ minimum: 0, description: "UTF-8 byte offset. Default: 0.", default: 0 })),
-	limit: Type.Optional(
-		Type.Integer({ minimum: 4, maximum: MAX_RESPONSE_PAGE_BYTES, description: "Maximum UTF-8 response bytes to return." }),
-	),
-});
-
-type SubagentResponseInput = Static<typeof SubagentResponseParams>;
-
-function requestedMode(params: SubagentInput): SubagentJobMode | undefined {
-	const modes: SubagentJobMode[] = [];
-	if (params.agent && params.task) modes.push("single");
-	if (params.tasks?.length) modes.push("parallel");
-	if (params.chain?.length) modes.push("chain");
-	return modes.length === 1 ? modes[0] : undefined;
-}
-
-function buildWorkers(params: SubagentInput, mode: SubagentJobMode): SubagentWorker<SingleResult>[] {
-	if (mode === "single") {
-		return [{ agent: params.agent!, description: oneLineDescription(params.description, params.task!), status: "queued" }];
-	}
-	if (mode === "parallel") {
-		return params.tasks!.map((task) => ({
-			agent: task.agent,
-			description: oneLineDescription(task.description, task.task),
-			status: "queued",
-		}));
-	}
-	return params.chain!.map((step, index) => ({
-		agent: step.agent,
-		description: oneLineDescription(step.description, step.task.replace(/\{previous\}/g, "")),
-		status: "queued",
-		step: index + 1,
-	}));
-}
-
-function jobDescription(workers: SubagentWorker<SingleResult>[], mode: SubagentJobMode): string {
-	if (mode === "single") return `${workers[0].agent} — ${workers[0].description}`;
-	return `${mode} ${workers.length}: ${workers.map((worker) => worker.description).join("; ")}`;
-}
-
-async function runWorkflow(
-	params: SubagentInput,
-	mode: SubagentJobMode,
-	jobId: string,
-	defaultCwd: string,
-	agents: AgentConfig[],
-	diagnostics: AgentDiagnostic[],
-	agentScope: AgentScope,
-	projectAgentsDir: string | null,
-	signal: AbortSignal,
-	onUpdate: OnUpdateCallback | undefined,
-	setWorkerStatus: (index: number, status: SubagentWorkerStatus, result?: SingleResult) => void,
-	reportLifecycleFailure: (message: string) => void,
-	resolveModelEffort: (result: SingleResult) => void,
-	parentSessionId: string | undefined,
-): Promise<SubagentToolResult> {
-	const makeDetails = (results: SingleResult[]): SubagentDetails => {
-		const failed = results.find(isFailedResult);
-		return {
-			jobId,
-			mode,
-			agentScope,
-			projectAgentsDir,
-			workflowStatus: failed ? "failed" : results.some((result) => result.exitCode === -1) ? "running" : "completed",
-			failureReason: failed?.failure?.message,
-			results,
-		};
-	};
-
-	if (mode === "chain") {
-		const results: SingleResult[] = [];
-		let previousOutput = "";
-		for (let index = 0; index < params.chain!.length; index++) {
-			if (signal.aborted) throw new Error("Subagent job was cancelled");
-			const step = params.chain![index];
-			const task = replacePreviousPlaceholder(step.task, previousOutput);
-			const description = oneLineDescription(step.description, step.task.replace(/\{previous\}/g, ""));
-			let result: SingleResult;
-			try {
-				result = await runSingleAgent(
-					defaultCwd,
-					agents,
-					diagnostics,
-					step.agent,
-					task,
-					description,
-					step.cwd,
-					index + 1,
-					signal,
-					() => setWorkerStatus(index, "running"),
-					(cancelled) => setWorkerStatus(index, "cancelled", cancelled),
-					reportLifecycleFailure,
-					onUpdate
-						? (partial) => {
-							const current = partial.details?.results[0];
-							if (current) onUpdate({ content: partial.content, details: makeDetails([...results, current]) });
-						}
-						: undefined,
-					makeDetails,
-					parentSessionId,
-				);
-			} catch (error) {
-				setWorkerStatus(index, signal.aborted ? "cancelled" : "failed");
-				throw error;
-			}
-			resolveModelEffort(result);
-			results.push(result);
-			setWorkerStatus(index, isFailedResult(result) ? "failed" : "completed", result);
-			if (isFailedResult(result)) {
-				const details = makeDetails(results);
-				return {
-					content: [{ type: "text", text: formatWorkflowContent(details) }],
-					details,
-					usage: aggregateResultUsage(results),
-				};
-			}
-			previousOutput = getFinalOutput(result.messages);
-		}
-		const details = makeDetails(results);
-		return {
-			content: [{ type: "text", text: formatWorkflowContent(details) }],
-			details,
-			usage: aggregateResultUsage(results),
-		};
-	}
-
-	if (mode === "parallel") {
-		const tasks = params.tasks!;
-		const allResults: SingleResult[] = tasks.map((task) => ({
-			agent: task.agent,
-			agentSource: "unknown",
-			task: task.task,
-			description: oneLineDescription(task.description, task.task),
-			exitCode: -1,
-			messages: [],
-			stderr: "",
-			usage: emptyUsage(),
-			turns: 0,
-		}));
-		const emitUpdate = () => {
-			const done = allResults.filter((result) => result.exitCode !== -1).length;
-			onUpdate?.({
-				content: [{ type: "text", text: `Parallel: ${done}/${allResults.length} done` }],
-				details: makeDetails([...allResults]),
-			});
-		};
-		const results = await mapWithConcurrencyLimit(tasks, MAX_CONCURRENCY, async (task, index) => {
-			if (signal.aborted) throw new Error("Subagent job was cancelled");
-			try {
-				const result = await runSingleAgent(
-					defaultCwd,
-					agents,
-					diagnostics,
-					task.agent,
-					task.task,
-					oneLineDescription(task.description, task.task),
-					task.cwd,
-					undefined,
-					signal,
-					() => setWorkerStatus(index, "running"),
-					(cancelled) => setWorkerStatus(index, "cancelled", cancelled),
-					reportLifecycleFailure,
-					(partial) => {
-						if (partial.details?.results[0]) {
-							allResults[index] = partial.details.results[0];
-							emitUpdate();
-						}
-					},
-					makeDetails,
-					parentSessionId,
-				);
-				resolveModelEffort(result);
-				allResults[index] = result;
-				setWorkerStatus(index, isFailedResult(result) ? "failed" : "completed", result);
-				emitUpdate();
-				return result;
-			} catch (error) {
-				setWorkerStatus(index, signal.aborted ? "cancelled" : "failed");
-				throw error;
-			}
-		});
-		const details = makeDetails(results);
-		return {
-			content: [{ type: "text", text: formatWorkflowContent(details) }],
-			details,
-			usage: aggregateResultUsage(results),
-		};
-	}
-
-	let result: SingleResult;
-	try {
-		result = await runSingleAgent(
-			defaultCwd,
-			agents,
-			diagnostics,
-			params.agent!,
-			params.task!,
-			oneLineDescription(params.description, params.task!),
-			params.cwd,
-			undefined,
-			signal,
-			() => setWorkerStatus(0, "running"),
-			(cancelled) => setWorkerStatus(0, "cancelled", cancelled),
-			reportLifecycleFailure,
-			onUpdate,
-			makeDetails,
-			parentSessionId,
-		);
-	} catch (error) {
-		setWorkerStatus(0, signal.aborted ? "cancelled" : "failed");
-		throw error;
-	}
-	resolveModelEffort(result);
-	setWorkerStatus(0, isFailedResult(result) ? "failed" : "completed", result);
-	const details = makeDetails([result]);
-	return {
-		content: [{ type: "text", text: formatWorkflowContent(details) }],
-		details,
-		usage: result.usage,
-	};
-}
+type SubagentWaitToolResult = AgentToolResult<SubagentWaitDetails>;
 
 function resultState(result: SingleResult): "running" | "completed" | "failed" {
 	if (result.exitCode === -1) return "running";
@@ -832,6 +156,15 @@ function formatResultSummary(result: SingleResult, theme: any): string {
 	let summary = `${icon} ${theme.fg("accent", label)} ${theme.fg("dim", formatUsageStats(result.usage, result.turns, model, effort))}`;
 	if (result.failure) summary += `\n${theme.fg("error", oneLineDescription(undefined, result.failure.message))}`;
 	return summary;
+}
+
+/** Render one bounded completion summary; the full trace lives behind subagent_result. */
+function formatSummaryLine(summary: BoundedResultSummary, theme: any): string {
+	const icon = summary.failureReason ? theme.fg("error", "✗") : theme.fg("success", "✓");
+	const label = summary.step ? `Step ${summary.step}: ${summary.agent}` : summary.agent;
+	let line = `${icon} ${theme.fg("accent", label)} ${theme.fg("dim", formatUsageStats(summary.usage, summary.turns, summary.model, summary.effort))}`;
+	if (summary.failureReason) line += `\n${theme.fg("error", oneLineDescription(undefined, summary.failureReason))}`;
+	return line;
 }
 
 function renderCollapsedResult(details: SubagentDetails, theme: any): Text {
@@ -875,75 +208,289 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	let shuttingDown = false;
 	const backgroundUsage = new BackgroundUsageLedger();
 
+	const store = new DurableStore({
+		appendEntry: (customType, data) => pi.appendEntry(customType, data),
+	});
+	const outbox = new CompletionOutbox(store);
+
+	/** Completion policy and owning turn for each background job. */
+	const workflowMeta = new Map<string, { policy: CompletionPolicy; parentTurnKey: string }>();
+	// Bounded, redacted read model for /subagents. It is fed from the same
+	// lifecycle callbacks the durable store uses, so the overlay can never show
+	// something the extension did not actually record.
+	const projection = new DashboardProjection();
+	let overlay: SubagentsOverlayComponent | undefined;
+	/**
+	 * Feed the dashboard read model. Called for every job, background or not:
+	 * the durable store only tracks background work, but /subagents has always
+	 * listed synchronous jobs too.
+	 */
+	const noteWorkflowStarted = (job: SubagentJob<SubagentToolResult, SingleResult>, policy: string) => {
+		// The description is already a bounded one-liner and the projection
+		// reduces it again; the full task body is deliberately never passed in.
+		projection.workflowStarted({ workflowId: job.id, policy, task: job.description });
+		job.workers.forEach((worker, index) => {
+			projection.workerStateChanged({
+				workflowId: job.id,
+				workerId: `${index + 1}:${worker.agent}`,
+				status: worker.status,
+			});
+		});
+		syncOverlay();
+	};
+	const noteWorkflowFinished = (job: SubagentJob<SubagentToolResult, SingleResult> | undefined) => {
+		if (!job) return;
+		closeChannels(job.id);
+		// A keepAlive job's children outlive its workflow on purpose, so they are
+		// only reaped by subagent_stop or session shutdown — not here.
+		projection.workflowFinished({
+			workflowId: job.id,
+			outcome: job.status === "completed" ? "completed" : job.status === "cancelled" ? "cancelled" : "failed",
+		});
+		syncOverlay();
+	};
+
+	/**
+	 * Ask/answer channels for live workers, keyed by job and worker index.
+	 *
+	 * The extension owns these rather than the transport: a question outlives the
+	 * streaming callback that noticed it, and answering one comes from the UI,
+	 * not from the child's output loop. Polled on a timer because filesystem
+	 * watch semantics differ by platform and a missed question would hang a
+	 * worker until its deadline.
+	 */
+	const channels = new Map<string, { channel: SupervisorChannel; jobId: string; workerIndex: number }>();
+	const pendingQuestions = new Map<string, { jobId: string; workerIndex: number; question: ChannelQuestion }>();
+	let channelPoll: ReturnType<typeof setInterval> | undefined;
+
+	const pollChannels = () => {
+		for (const entry of channels.values()) {
+			for (const question of entry.channel.collect()) {
+				pendingQuestions.set(question.id, { jobId: entry.jobId, workerIndex: entry.workerIndex, question });
+				projection.workerQuestionAsked({
+					workflowId: entry.jobId,
+					workerId: `${entry.workerIndex + 1}:worker`,
+					questionId: question.id,
+					text: question.text,
+				});
+				latestContext?.ui.notify(
+					`Subagent ${entry.jobId} worker ${entry.workerIndex + 1} asks: ${question.text}\nAnswer with /subagent-answer ${question.id} <text>`,
+					"warning",
+				);
+			}
+		}
+		syncOverlay();
+		if (channels.size === 0 && channelPoll) {
+			clearInterval(channelPoll);
+			channelPoll = undefined;
+		}
+	};
+
+	const openChannel = (jobId: string, workerIndex: number): string | undefined => {
+		try {
+			const channel = SupervisorChannel.create();
+			channels.set(`${jobId}:${workerIndex}`, { channel, jobId, workerIndex });
+			if (!channelPoll) {
+				channelPoll = setInterval(pollChannels, 500);
+				// Never hold the process open just to look for questions.
+				channelPoll.unref?.();
+			}
+			return channel.dir;
+		} catch {
+			// A worker that cannot get a channel simply runs without one.
+			return undefined;
+		}
+	};
+
+	const closeChannels = (jobId: string) => {
+		for (const [key, entry] of [...channels]) {
+			if (entry.jobId !== jobId) continue;
+			entry.channel.close();
+			channels.delete(key);
+		}
+		for (const [id, entry] of [...pendingQuestions]) {
+			if (entry.jobId === jobId) pendingQuestions.delete(id);
+		}
+	};
+
+	/**
+	 * Persistent-worker transports, one per keepAlive job.
+	 *
+	 * Scoped per job rather than shared, because "stop this job" has to mean
+	 * "stop exactly these processes" — a transport shared across jobs could not
+	 * offer that without letting one job's stop kill another's worker.
+	 */
+	const persistent = new Map<string, RpcWorkerTransport>();
+	/** Replaying a job's original call is what lets subagent_send reach the same child. */
+	const persistentCalls = new Map<string, { agent: string; cwd?: string; agentScope: AgentScope }>();
+
+	const persistentTransport = (jobId: string): RpcWorkerTransport => {
+		const existing = persistent.get(jobId);
+		if (existing) return existing;
+		const transport = new RpcWorkerTransport();
+		persistent.set(jobId, transport);
+		return transport;
+	};
+
+	const stopPersistent = async (jobId: string) => {
+		const transport = persistent.get(jobId);
+		if (!transport) return false;
+		persistent.delete(jobId);
+		persistentCalls.delete(jobId);
+		await transport.stopAll();
+		return true;
+	};
+
+	/** Refresh an open overlay; a no-op when nothing is showing. */
+	const syncOverlay = () => {
+		try {
+			overlay?.sync();
+		} catch {
+			// Dashboard rendering must never disturb job bookkeeping.
+		}
+	};
+
+	const coordinator = new CompletionCoordinator({
+		outbox,
+		host: {
+			sendMessage: (message, options) => pi.sendMessage(message as never, options),
+			notify: (text, level) => latestContext?.ui.notify(text, level),
+			isIdle: () => latestContext?.isIdle?.() ?? true,
+		},
+		messageType: COMPLETION_MESSAGE_TYPE,
+		byteLimit: COMPLETION_OUTPUT_CAP,
+		buildDetails: (packet, workflows) => {
+			const first = workflows[0];
+			return {
+				packetId: packet.id,
+				jobId: first?.jobId ?? packet.workflowIds[0] ?? packet.id,
+				status: first?.status ?? "completed",
+				mode: first?.mode ?? "single",
+				description: first?.description ?? "background task",
+				startedAt: first?.startedAt ?? packet.createdAt,
+				finishedAt: first?.finishedAt,
+				summaries: workflows.flatMap((workflow) => [...workflow.summaries]),
+				error: first?.error,
+			} satisfies CompletionMessageDetails;
+		},
+	});
+
+	const recordWorkflowStarted = (
+		job: SubagentJob<SubagentToolResult, SingleResult>,
+		meta: { policy: CompletionPolicy; parentTurnKey: string },
+	) => {
+		store.update((state) => {
+			state.workflows.push({
+				id: job.id,
+				mode: job.mode,
+				policy: meta.policy,
+				parentTurnKey: meta.parentTurnKey,
+				description: job.description,
+				status: "running",
+				createdAt: job.startedAt,
+				workers: job.workers.map(
+					(worker, index): WorkerRecord => ({
+						index,
+						agent: worker.agent,
+						description: worker.description,
+						step: worker.step,
+						status: worker.status,
+						attempts: [],
+					}),
+				),
+			});
+		});
+	};
+
+	const recordWorkflowFinished = (
+		job: SubagentJob<SubagentToolResult, SingleResult>,
+		summaries: BoundedResultSummary[],
+	) => {
+		store.update((state) => {
+			const record = state.workflows.find((workflow) => workflow.id === job.id);
+			if (!record) return;
+			record.status = job.status;
+			record.finishedAt = job.finishedAt;
+			record.error = job.error;
+			job.workers.forEach((worker, index) => {
+				const workerRecord = record.workers[index];
+				if (!workerRecord) return;
+				workerRecord.status = worker.status;
+				workerRecord.summary = summaries[index] ?? workerRecord.summary;
+			});
+			// A finished workflow owns no processes.
+			state.leases = state.leases.filter((lease) => lease.workflowId !== job.id);
+		});
+	};
+
+	const summarizeJob = (job: SubagentJob<SubagentToolResult, SingleResult>): BoundedResultSummary[] =>
+		buildResultSummaries(
+			(job.result?.details?.results ?? []).map((result) => ({
+				agent: result.agent,
+				step: result.step,
+				response: getResultOutput(result),
+				failureReason: result.failure?.message,
+				usage: result.usage,
+				turns: result.turns,
+				model: result.model ?? result.requestedModel,
+				effort: result.modelEffort ?? result.effort,
+			})),
+		);
+
 	const formatBackgroundUsage = () => {
 		const snapshot = backgroundUsage.snapshot();
 		return `${snapshot.workerCount} worker${snapshot.workerCount === 1 ? "" : "s"} · ${formatUsageStats(snapshot.usage)}`;
 	};
 
+	/**
+	 * The main screen gets a count and nothing else. Task text, agent names, and
+	 * job descriptions stay off it; /subagents shows them on demand.
+	 */
 	const updateUi = () => {
 		const ctx = latestContext;
 		if (!ctx?.hasUI) return;
 		const activeJobs = jobs.active();
-		const runningWorkers = activeJobs.flatMap((job) =>
-			job.workers.filter((worker) => worker.status === "running").map((worker) => ({ job, worker })),
+		const runningWorkers = activeJobs.reduce(
+			(total, job) => total + job.workers.filter((worker) => worker.status === "running").length,
+			0,
 		);
 		const backgroundSnapshot = backgroundUsage.snapshot();
-		const backgroundStatus = backgroundSnapshot.workerCount
-			? `bg ${formatTokens(backgroundSnapshot.usage.totalTokens)} tok${backgroundSnapshot.usage.cost.total ? ` $${backgroundSnapshot.usage.cost.total.toFixed(4)}` : ""}`
-			: "";
-		if (activeJobs.length === 0) {
-			ctx.ui.setWidget(WIDGET_ID, undefined);
-			ctx.ui.setStatus(STATUS_ID, backgroundStatus ? `subagents: ${backgroundStatus}` : undefined);
-			return;
+		const parts: string[] = [];
+		if (activeJobs.length) {
+			parts.push(`${activeJobs.length} job${activeJobs.length === 1 ? "" : "s"}`, `${runningWorkers} running`);
 		}
-		const lines = [
-			`Subagents running: ${runningWorkers.length}`,
-			...runningWorkers.map(({ job, worker }) => `  ${worker.agent} — ${worker.description} (${job.id})`),
-		];
-		if (runningWorkers.length === 0) {
-			lines.push(...activeJobs.map((job) => `  ${job.id} — ${job.status}: ${job.description}`));
+		if (backgroundSnapshot.workerCount) {
+			parts.push(
+				`bg ${formatTokens(backgroundSnapshot.usage.totalTokens)} tok${backgroundSnapshot.usage.cost.total ? ` $${backgroundSnapshot.usage.cost.total.toFixed(4)}` : ""}`,
+			);
 		}
-		ctx.ui.setWidget(WIDGET_ID, lines);
-		ctx.ui.setStatus(STATUS_ID, `subagents: ${runningWorkers.length}${backgroundStatus ? ` · ${backgroundStatus}` : ""}`);
+		ctx.ui.setStatus(STATUS_ID, parts.length ? `subagents: ${parts.join(" · ")}` : undefined);
 	};
 
 	const jobs = new SubagentJobManager<SubagentToolResult, SingleResult>({
 		onChange: updateUi,
 		onFinish: (job) => {
+			const meta = workflowMeta.get(job.id);
+			workflowMeta.delete(job.id);
+			const summaries = summarizeJob(job);
+			recordWorkflowFinished(job, summaries);
+			noteWorkflowFinished(job);
 			if (shuttingDown) return;
-			const prefix = `Subagent background job ${job.id} ${job.status}.\n\n`;
-			const responseText = job.result?.details
-				? formatWorkflowContent(
-						job.result.details,
-						Math.max(0, COMPLETION_OUTPUT_CAP - Buffer.byteLength(prefix, "utf8")),
-					)
-				: undefined;
-			const fullContent = responseText
-				? `${prefix}${responseText}`
-				: `Subagent background job ${job.id} ${job.status}: ${job.error || "No result was returned."}`;
-			const content = truncateModelOutput(fullContent, COMPLETION_OUTPUT_CAP, "is available through subagent_result");
-			pi.sendMessage(
-				{
-					customType: COMPLETION_MESSAGE_TYPE,
-					content,
-					display: true,
-					details: {
-						jobId: job.id,
-						status: job.status,
-						mode: job.mode,
-						description: job.description,
-						startedAt: job.startedAt,
-						finishedAt: job.finishedAt,
-						result: job.result?.details,
-						error: job.error,
-					} satisfies CompletionMessageDetails,
-				},
-				{ deliverAs: "followUp", triggerTurn: true },
-			);
-			latestContext?.ui.notify(
-				`Subagent job ${job.id} ${job.status}: ${job.description}`,
-				job.status === "completed" ? "info" : job.status === "cancelled" ? "warning" : "error",
-			);
+			// The coordinator owns every decision about reaching the model: whether
+			// anything is delivered, when it is safe, and whether a turn may be
+			// triggered at all. Completions never send from here.
+			coordinator.finish({
+				jobId: job.id,
+				status: job.status,
+				mode: job.mode,
+				description: job.description,
+				policy: meta?.policy ?? "notify",
+				parentTurnKey: meta?.parentTurnKey ?? coordinator.currentTurnKey(),
+				summaries,
+				error: job.error,
+				startedAt: job.startedAt,
+				finishedAt: job.finishedAt,
+			} satisfies FinishedWorkflow);
 		},
 	});
 
@@ -952,12 +499,14 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		const status = details?.status ?? "completed";
 		const icon = status === "completed" ? theme.fg("success", "✓") : status === "cancelled" ? theme.fg("warning", "■") : theme.fg("error", "✗");
 		const summary = `${icon} ${theme.fg("toolTitle", theme.bold(`Subagent ${details?.jobId ?? "job"}`))} ${theme.fg("muted", `${status} — ${details?.description ?? "background task"}`)}`;
-		if (details?.result?.results.length) {
-			if (expanded) return renderExpandedResult(details.result, theme);
+		if (details?.summaries?.length) {
 			const container = new Container();
 			container.addChild(new Text(summary, 0, 0));
-			container.addChild(renderCollapsedResult(details.result, theme));
-			return container;
+			container.addChild(new Text(details.summaries.map((entry) => formatSummaryLine(entry, theme)).join("\n"), 0, 0));
+			if (!expanded) return container;
+			const body = details.summaries.map((entry) => entry.text).join("\n\n---\n\n");
+			container.addChild(new Markdown(tailOutputLines(body, EXPANDED_MAX_ROWS), 0, 0, getMarkdownTheme()));
+			return new HeightLimitedComponent(container, { maxRows: EXPANDED_MAX_ROWS, headerRows: 1 });
 		}
 		const content = typeof message.content === "string" ? message.content : details?.error || "No completion details.";
 		if (!expanded) return new Text(`${summary}\n${theme.fg("error", content)}`, 0, 0);
@@ -971,22 +520,151 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		description: "Inspect active and recently completed subagent jobs",
 		handler: async (_args, ctx) => {
 			latestContext = ctx;
-			const allJobs = jobs.list();
-			if (allJobs.length === 0) {
-				ctx.ui.notify(`No active or recent subagent jobs.\nBackground usage: ${formatBackgroundUsage()}`, "info");
+			const snapshot = projection.snapshot();
+			const usageLine = `Background usage: ${formatBackgroundUsage()}`;
+
+			// ctx.ui.custom returns undefined where there is no interactive UI (RPC
+			// mode), so the text listing stays the fallback rather than the overlay
+			// silently doing nothing.
+			const factory = createSubagentsOverlay(
+				projection,
+				{
+					onCancel: (workflowId) => {
+						void jobs.cancel(workflowId).then(syncOverlay);
+					},
+					// The overlay has no text input of its own, so both keys point at
+					// the command that does take one, pre-filled with what the user
+					// would otherwise have to look up.
+					onAnswer: (workflowId) => {
+						const waiting = [...pendingQuestions.entries()].filter(([, entry]) => entry.jobId === workflowId);
+						ctx.ui.notify(
+							waiting.length
+								? waiting
+										.map(([id, entry]) => `/subagent-answer ${id} <text>\n  worker ${entry.workerIndex + 1}: ${entry.question.text}`)
+										.join("\n")
+								: `No worker of ${workflowId} is waiting on an answer.`,
+							"info",
+						);
+					},
+					onSteer: (workflowId) => {
+						ctx.ui.notify(
+							persistent.has(workflowId)
+								? `Steer this worker with /subagent-steer ${workflowId} <text>.`
+								: `${workflowId} has no persistent worker to steer. Only a job started with keepAlive: true can be steered mid-turn.`,
+							"info",
+						);
+					},
+				},
+				{ onCreated: (component) => (overlay = component) },
+			);
+			try {
+				const handle = ctx.ui.custom?.(factory as never, {
+					overlay: true,
+					overlayOptions: { width: "90%", minWidth: 60, maxHeight: "80%", margin: 1 },
+				});
+				if (handle !== undefined) {
+					await handle;
+					overlay = undefined;
+					return;
+				}
+			} catch {
+				// An overlay that cannot open must not swallow the command; fall through.
+			}
+			overlay = undefined;
+			if (snapshot.workflows.length === 0) {
+				ctx.ui.notify(`No active or recent subagent jobs.\n${usageLine}`, "info");
 				return;
 			}
-			const lines = allJobs.map((job) => {
-				const elapsed = Math.max(0, (job.finishedAt ?? Date.now()) - job.startedAt);
-				const workers = job.workers.map((worker) => `${worker.agent}:${worker.status}`).join(", ");
-				const reason = job.error ? `\n  Reason: ${job.error}` : "";
-				const results = job.result?.details?.results ?? [];
-				const usage = results.length
-					? `\n  ${formatUsageStats(aggregateResultUsage(results), results.reduce((sum, result) => sum + result.turns, 0))}`
-					: "";
-				return `${job.id}  ${job.status}  ${(elapsed / 1000).toFixed(1)}s\n  ${job.description}\n  ${workers}${reason}${usage}`;
+			ctx.ui.notify(`${renderTextFallback(snapshot)}\n\n${usageLine}`, "info");
+		},
+	});
+
+	pi.registerCommand("subagent-answer", {
+		description: "Answer a subagent's question: /subagent-answer <question-id> <text>",
+		getArgumentCompletions: (prefix) => {
+			const matches = [...pendingQuestions.entries()].filter(([id]) => id.startsWith(prefix));
+			return matches.length
+				? matches.map(([id, entry]) => ({
+					value: id,
+					label: id,
+					description: `job ${entry.jobId} worker ${entry.workerIndex + 1}: ${entry.question.text}`,
+				}))
+				: null;
+		},
+		handler: async (args, ctx) => {
+			latestContext = ctx;
+			const trimmed = args.trim();
+			const separator = trimmed.indexOf(" ");
+			if (separator < 0) {
+				const waiting = [...pendingQuestions.entries()]
+					.map(([id, entry]) => `  ${id}  (job ${entry.jobId}, worker ${entry.workerIndex + 1}): ${entry.question.text}`)
+					.join("\n");
+				ctx.ui.notify(
+					waiting
+						? `Usage: /subagent-answer <question-id> <text>\n\nWaiting questions:\n${waiting}`
+						: "No subagent is waiting on an answer.",
+					"info",
+				);
+				return;
+			}
+			const questionId = trimmed.slice(0, separator);
+			const text = trimmed.slice(separator + 1).trim();
+			const pending = pendingQuestions.get(questionId);
+			if (!pending) {
+				ctx.ui.notify(`No subagent is waiting on question ${questionId}.`, "warning");
+				return;
+			}
+			const entry = channels.get(`${pending.jobId}:${pending.workerIndex}`);
+			if (!entry?.channel.answer(questionId, text)) {
+				ctx.ui.notify(`Could not deliver the answer to ${questionId}; the worker may have already stopped.`, "warning");
+				pendingQuestions.delete(questionId);
+				return;
+			}
+			pendingQuestions.delete(questionId);
+			projection.workerQuestionResolved({
+				workflowId: pending.jobId,
+				workerId: `${pending.workerIndex + 1}:worker`,
+				questionId,
 			});
-			ctx.ui.notify(`Subagent jobs:\n${lines.join("\n")}\n\nBackground usage: ${formatBackgroundUsage()}`, "info");
+			syncOverlay();
+			ctx.ui.notify(`Answered ${questionId}.`, "info");
+		},
+	});
+
+	pi.registerCommand("subagent-steer", {
+		description: "Steer a running persistent subagent: /subagent-steer <job-id> <text>",
+		getArgumentCompletions: (prefix) => {
+			const matches = [...persistentCalls.entries()].filter(([id]) => id.startsWith(prefix));
+			return matches.length
+				? matches.map(([id, call]) => ({ value: id, label: id, description: `persistent worker running ${call.agent}` }))
+				: null;
+		},
+		handler: async (args, ctx) => {
+			latestContext = ctx;
+			const trimmed = args.trim();
+			const separator = trimmed.indexOf(" ");
+			if (separator < 0) {
+				const alive = [...persistentCalls.keys()].join(", ");
+				ctx.ui.notify(
+					alive ? `Usage: /subagent-steer <job-id> <text>\n\nPersistent jobs: ${alive}` : "No persistent subagent job is running.",
+					"info",
+				);
+				return;
+			}
+			const jobId = trimmed.slice(0, separator);
+			const text = trimmed.slice(separator + 1).trim();
+			const transport = persistent.get(jobId);
+			if (!transport) {
+				ctx.ui.notify(`No persistent subagent job ${jobId}. Only a job started with keepAlive: true can be steered.`, "warning");
+				return;
+			}
+			const accepted = transport.steer(text);
+			ctx.ui.notify(
+				accepted
+					? `Steered ${jobId}; the worker receives this after its current tool calls.`
+					: `${jobId} is not running a turn right now, so there is nothing to steer.`,
+				accepted ? "info" : "warning",
+			);
 		},
 	});
 
@@ -1017,31 +695,130 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.on("session_start", async (_event, ctx) => {
-		latestContext = ctx;
-		shuttingDown = false;
-		backgroundUsage.restore(undefined);
-		const entries = ctx.sessionManager.getEntries();
+	/** Usage written by versions that predate the consolidated state snapshot. */
+	const legacyUsageSnapshot = (entries: readonly SessionEntryLike[]): BackgroundUsageSnapshot | undefined => {
 		for (let index = entries.length - 1; index >= 0; index--) {
 			const entry = entries[index];
-			if (
-				entry.type === "custom" &&
-				entry.customType === BACKGROUND_USAGE_ENTRY_TYPE &&
-				backgroundUsage.restore(entry.data as BackgroundUsageSnapshot | undefined)
-			) break;
+			if (entry?.type === "custom" && entry.customType === BACKGROUND_USAGE_ENTRY_TYPE) {
+				return entry.data as BackgroundUsageSnapshot | undefined;
+			}
 		}
+		return undefined;
+	};
+
+	/** Packet ids that actually reached the transcript, so delivery cannot fire twice. */
+	const collectDeliveredPacketIds = (entries: readonly SessionEntryLike[]): Set<string> => {
+		const ids = new Set<string>();
+		for (const entry of entries) {
+			const message = (entry?.message ?? entry) as { customType?: string; details?: { packetId?: unknown } };
+			if (message?.customType !== COMPLETION_MESSAGE_TYPE) continue;
+			const packetId = message.details?.packetId;
+			if (typeof packetId === "string") ids.add(packetId);
+		}
+		return ids;
+	};
+
+	pi.on("session_start", async (event, ctx) => {
+		latestContext = ctx;
+		shuttingDown = false;
+		const entries = (ctx.sessionManager?.getEntries?.() ?? []) as SessionEntryLike[];
+		const restored = restoreState(entries);
+
+		const interrupted: string[] = [];
+		for (const workflow of restored.workflows) {
+			if (isTerminalWorkflow(workflow.status)) continue;
+			// The process that owned this workflow is gone. It is neither running
+			// nor cleanly finished, and must never be shown as still running.
+			workflow.status = "interrupted";
+			workflow.error ??= "Interrupted when the previous session ended.";
+			for (const worker of workflow.workers) {
+				if (worker.status === "queued" || worker.status === "running") worker.status = "interrupted";
+			}
+			interrupted.push(workflow.id);
+		}
+
+		// A fork inherits the source session's state, but not its processes: those
+		// leases may still belong to a live session that is still using them.
+		const reason = (event as { reason?: string } | undefined)?.reason;
+		const orphans = reason === "fork" ? [] : restored.leases;
+		restored.leases = [];
+		store.load(restored);
+		backgroundUsage.restore(restored.usage ?? legacyUsageSnapshot(entries));
+
+		if (orphans.length) {
+			const outcome = reapLeases(orphans);
+			if (outcome.reaped.length && ctx.hasUI) {
+				ctx.ui.notify(
+					`Terminated ${outcome.reaped.length} orphaned subagent worker${outcome.reaped.length === 1 ? "" : "s"} left running by a previous session.`,
+					"warning",
+				);
+			}
+		}
+		// Worktrees belonging to the previous session's workflows. Only ids this
+		// session inherited are named, so a second Pi session working in the same
+		// repository never has its worktrees deleted from under it; a fork names
+		// none, because the session it forked from may still be using them.
+		if (reason !== "fork" && restored.workflows.length) {
+			const repoRoot = resolveRepoRoot(ctx.cwd);
+			if (repoRoot) {
+				const report = reapWorktreesFor(
+					repoRoot,
+					restored.workflows.map((workflow) => workflow.id),
+				);
+				if (report.kept.length && ctx.hasUI) {
+					ctx.ui.notify(
+						`${report.kept.length} subagent worktree${report.kept.length === 1 ? "" : "s"} from the previous session still hold unapplied changes and were kept: ${report.kept.join(", ")}`,
+						"warning",
+					);
+				}
+			}
+		}
+		if (interrupted.length && ctx.hasUI) {
+			ctx.ui.notify(
+				`${interrupted.length} subagent job${interrupted.length === 1 ? "" : "s"} did not survive the previous session; their results were not retained.`,
+				"warning",
+			);
+		}
+		coordinator.reconcile(collectDeliveredPacketIds(entries));
+		store.flush();
 		updateUi();
+	});
+
+	// A new user request makes any pending delegation from an earlier turn stale:
+	// its result may no longer be delivered by waking the agent.
+	pi.on("input", (event) => {
+		const source = (event as { source?: string } | undefined)?.source;
+		if (source === "interactive" || source === "rpc") coordinator.noteUserInput();
+	});
+
+	// The only moment a triggered turn is safe.
+	pi.on("agent_settled", () => {
+		coordinator.noteSettled();
 	});
 
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
-		latestContext?.ui.setWidget(WIDGET_ID, undefined);
 		latestContext?.ui.setStatus(STATUS_ID, undefined);
 		await jobs.cancelAll(false);
+		// keepAlive children are deliberately not reaped when their workflow ends,
+		// so shutdown is the backstop that stops them outliving the session.
+		for (const jobId of [...persistent.keys()]) await stopPersistent(jobId);
+		for (const entry of [...channels.values()]) entry.channel.close();
+		channels.clear();
+		pendingQuestions.clear();
+		if (channelPoll) {
+			clearInterval(channelPoll);
+			channelPoll = undefined;
+		}
+		store.flush();
 		latestContext = undefined;
 	});
 
 	pi.on("tool_result", (event) => {
+		if (event.toolName === "subagent_send") {
+			const details = event.details as { delivered?: boolean; failure?: unknown } | undefined;
+			if (details && (details.delivered !== true || details.failure)) return { isError: true };
+		}
 		if (event.toolName === "subagent") {
 			const details = event.details as SubagentDetails | undefined;
 			if (details?.workflowStatus === "failed") return { isError: true };
@@ -1149,25 +926,208 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerTool({
+		name: "subagent_send",
+		label: "Subagent Send",
+		description:
+			"Continue the conversation with a job started using keepAlive: true. The worker keeps its context from earlier prompts, so refer back to them rather than restating everything. Returns the worker's reply.",
+		promptSnippet: "Send a follow-up message to a persistent subagent",
+		promptGuidelines: [
+			"Use subagent_send only for a job started with keepAlive: true; an ordinary background job has already exited and cannot be continued.",
+		],
+		parameters: SubagentSendParams,
+		async execute(_toolCallId, params: SubagentSendInput, signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
+			latestContext = ctx;
+			const call = persistentCalls.get(params.jobId);
+			const transport = persistent.get(params.jobId);
+			if (!call || !transport) {
+				const alive = [...persistentCalls.keys()];
+				return {
+					content: [
+						{
+							type: "text",
+							text: alive.length
+								? `No persistent subagent job ${params.jobId}. Persistent jobs: ${alive.join(", ")}.`
+								: `No persistent subagent job ${params.jobId}. Start one with keepAlive: true.`,
+						},
+					],
+					details: { jobId: params.jobId, delivered: false },
+				};
+			}
+			if (params.delivery === "steer") {
+				// A steer only means something while a turn is in flight; queued
+				// against an idle worker it would vanish, so say so instead.
+				const accepted = transport.steer(params.text);
+				return {
+					content: [
+						{
+							type: "text",
+							text: accepted
+								? `Steered job ${params.jobId}. The worker receives this after its current tool calls, before its next model call; its reply arrives with the turn already in progress.`
+								: `Job ${params.jobId} is not running a turn right now, so there is nothing to steer. Send the message with delivery "followUp" instead.`,
+						},
+					],
+					details: { jobId: params.jobId, delivered: accepted, delivery: "steer" },
+				};
+			}
+			const discovery = discoverAgents(ctx.cwd, call.agentScope);
+			const agent = discovery.agents.find((candidate) => candidate.name === call.agent);
+			if (!agent) {
+				return {
+					content: [{ type: "text", text: `Agent "${call.agent}" is no longer available, so job ${params.jobId} cannot be continued.` }],
+					details: { jobId: params.jobId, delivered: false },
+				};
+			}
+			const settings = loadSettings();
+			const description = oneLineDescription(undefined, params.text);
+			const makeDetails = (results: SingleResult[]): SubagentDetails => ({
+				jobId: params.jobId,
+				mode: "single",
+				agentScope: call.agentScope,
+				projectAgentsDir: discovery.projectAgentsDir,
+				workflowStatus: results.some(isFailedResult) ? "failed" : "completed",
+				results,
+			});
+			let result: SingleResult;
+			try {
+				result = await transport.run({
+					agent,
+					task: params.text,
+					description,
+					cwd: call.cwd ?? ctx.cwd,
+					step: undefined,
+					sessionId: ctx.sessionManager?.getSessionId?.(),
+					signal: signal ?? new AbortController().signal,
+					runtime: { settings },
+					onStart: () => {},
+					onCancelledResult: () => {},
+					onLifecycleFailure: () => {},
+					onUpdate: undefined,
+					makeDetails,
+				});
+			} catch (error) {
+				return {
+					content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+					details: { jobId: params.jobId, delivered: false },
+				};
+			}
+			return {
+				content: [{ type: "text", text: getResultOutput(result) }],
+				details: { jobId: params.jobId, delivered: true, failure: result.failure },
+				usage: result.usage,
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "subagent_stop",
+		label: "Subagent Stop",
+		description:
+			"Stop a persistent subagent job's worker processes. Always stop a keepAlive job once you are done with it; its child process otherwise stays resident until the session ends.",
+		promptSnippet: "Stop a persistent subagent's worker processes",
+		parameters: SubagentStopParams,
+		async execute(_toolCallId, params: SubagentStopInput, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
+			latestContext = ctx;
+			const stopped = await stopPersistent(params.jobId);
+			return {
+				content: [
+					{
+						type: "text",
+						text: stopped
+							? `Stopped persistent subagent job ${params.jobId}.`
+							: `No persistent subagent job ${params.jobId} was running.`,
+					},
+				],
+				details: { jobId: params.jobId, stopped },
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "subagent_wait",
+		label: "Subagent Wait",
+		description:
+			"Block until background subagent jobs finish, then return their responses. Background jobs never interrupt you on their own, so this is how delegated work is collected. The wait is bounded: a timeout reports progress instead of failing, and the jobs keep running.",
+		parameters: SubagentWaitParams,
+		async execute(_toolCallId, params: SubagentWaitInput, signal): Promise<SubagentWaitToolResult> {
+			const requested = params.jobIds?.length ? params.jobIds : jobs.active().map((job) => job.id);
+			if (requested.length === 0) {
+				return {
+					content: [{ type: "text", text: "No active subagent jobs to wait for." }],
+					details: { jobIds: [], missing: [], timedOut: false, aborted: false },
+				};
+			}
+			const outcome = await jobs.waitFor(requested, {
+				mode: params.mode ?? "all",
+				timeoutMs: params.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
+				signal,
+			});
+			const perJobLimit = Math.max(1024, Math.floor(COMPLETION_OUTPUT_CAP / Math.max(1, outcome.jobs.length)));
+			const sections = outcome.jobs.map((job) => {
+				const header = `Job ${job.id} (${job.mode}) is ${job.status}.`;
+				if (job.result?.details) return `${header}\n\n${formatWorkflowContent(job.result.details, perJobLimit)}`;
+				const workers = job.workers
+					.map((worker, index) => `  ${index + 1}. ${worker.agent} — ${worker.status}`)
+					.join("\n");
+				return `${header}${job.error ? ` Reason: ${job.error}` : ""}\n${workers}`;
+			});
+			const notes: string[] = [];
+			if (outcome.timedOut) {
+				notes.push("The wait timed out; the jobs below are still running. Call subagent_wait again to keep waiting.");
+			}
+			if (outcome.aborted) notes.push("The wait was cancelled; the jobs below are still running.");
+			if (outcome.missing.length) notes.push(`Unknown or expired job IDs: ${outcome.missing.join(", ")}.`);
+			const text = [...notes, ...sections].join("\n\n") || "No subagent jobs matched.";
+			return {
+				content: [{ type: "text", text: truncateModelOutput(text, COMPLETION_OUTPUT_CAP, "is available through subagent_result") }],
+				details: {
+					jobIds: outcome.jobs.map((job) => job.id),
+					missing: outcome.missing,
+					timedOut: outcome.timedOut,
+					aborted: outcome.aborted,
+				},
+			};
+		},
+		renderCall(args, theme) {
+			const ids = (args as SubagentWaitInput).jobIds;
+			return new Text(theme.fg("toolTitle", `subagent_wait ${ids?.length ? ids.join(", ") : "all active"}`), 0, 0);
+		},
+		renderResult(result, { expanded }, theme) {
+			const text = result.content.find((part) => part.type === "text");
+			const content = text?.type === "text" ? text.text : "(no response)";
+			const details = result.details as SubagentWaitDetails | undefined;
+			if (!expanded) {
+				const state = details?.timedOut ? "timed out" : details?.aborted ? "cancelled" : "finished";
+				return new Text(theme.fg("muted", `subagent_wait ${state} (${details?.jobIds.length ?? 0} jobs)`), 0, 0);
+			}
+			return new HeightLimitedComponent(new Markdown(content, 0, 0, getMarkdownTheme()), { maxRows: EXPANDED_MAX_ROWS });
+		},
+	});
+
+	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
 		description: [
 			"Delegate tasks to specialized agents with isolated context.",
 			"Runs in the background by default and returns a job ID immediately; set background:false to wait synchronously. Background mode is unavailable in print and JSON sessions.",
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
-			"Parallel output reserves context for every worker; use subagent_result with the job ID and worker number to retrieve individual completed responses, including while siblings run.",
+			"A started background job owns the task it was given: do not also perform that task yourself, and do not answer from your own work while it runs.",
+			"Background results are never pushed at you. Call subagent_wait to block until jobs finish, or subagent_result with the job ID and worker number to read an individual completed response, including while siblings run.",
 			"Background write-capable workers can race with main-thread edits; prefer read-only scouts and reviewers.",
 			`Default agent scope is user (${path.join(getAgentDir(), "agents")}); set agentScope to both or project for ${CONFIG_DIR_NAME}/agents.`,
 		].join(" "),
 		promptSnippet: "Delegate isolated tasks to background or synchronous subagents",
 		promptGuidelines: [
+			"After starting a background subagent job, do not duplicate the delegated work or answer the delegated question yourself; the job owns it. Acknowledge that it is running, then collect its result with subagent_wait before answering.",
 			"Prefer read-only scout and reviewer agents for unattended background subagent work; asynchronous write-capable subagents can race with main-thread edits.",
 			"For parallel jobs, use subagent_result to retrieve a completed worker individually when its bounded excerpt is insufficient or siblings are still running.",
+			"When one parallel task needs another's answer, give the producer an id and the consumer needs: [that id] plus {outputs.<id>} in its prompt, rather than serializing the whole job into a chain.",
+			"Use quorum when several tasks are attempts at the same answer and the first N good ones are enough; leave it unset when every task is a distinct piece of work.",
 		],
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			latestContext = ctx;
+			const settings = loadSettings();
 			const mode = requestedMode(params);
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const rejected = (reason: string, rejectedMode: SubagentJobMode = mode ?? "single"): SubagentToolResult => ({
@@ -1201,7 +1161,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				return rejected(`Too many parallel tasks (${params.tasks!.length}). Maximum: ${MAX_PARALLEL_TASKS}.`, mode);
 			}
 
-			if ((agentScope === "project" || agentScope === "both") && (params.confirmProjectAgents ?? true) && ctx.hasUI) {
+			// Whether repository-controlled agents need a human decision is user
+			// policy, not a model-supplied argument: params.confirmProjectAgents
+			// is accepted for schema compatibility and deliberately ignored.
+			if ((agentScope === "project" || agentScope === "both") && settings.confirmProjectAgents === "always") {
 				const requestedNames = new Set<string>();
 				if (params.agent) requestedNames.add(params.agent);
 				for (const task of params.tasks ?? []) requestedNames.add(task.agent);
@@ -1209,6 +1172,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				const projectAgents = [...requestedNames]
 					.map((name) => discovery.agents.find((agent) => agent.name === name))
 					.filter((agent): agent is AgentConfig => agent?.source === "project");
+				if (projectAgents.length && !ctx.hasUI) {
+					return rejected(
+						`Project-local agents (${projectAgents.map((agent) => agent.name).join(", ")}) need an interactive confirmation, which this session cannot show. Use agentScope:user, or set confirmProjectAgents to "never" in pi-subagents.json to accept repository-controlled agents unattended.`,
+						mode,
+					);
+				}
 				if (projectAgents.length) {
 					const approved = await ctx.ui.confirm(
 						"Run project-local agents?",
@@ -1232,6 +1201,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
 			const workers = buildWorkers(params, mode);
 			const background = backgroundPolicy.background;
+			const completionPolicy: CompletionPolicy = params.completion ?? "notify";
+			// Only single mode can be continued: subagent_send addresses a job, and
+			// a job with several workers has no unambiguous "the worker" to reach.
+			const keepAlive = params.keepAlive === true && mode === "single";
 			const resolveModelEffort = (result: SingleResult) => {
 				const provider = result.selectedProvider ?? result.provider;
 				const modelId = result.selectedModel ?? result.model;
@@ -1280,19 +1253,108 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 						(index, status, result) => {
 							jobs.updateWorker(jobId, index, status, result);
 							recordBackgroundUsage(jobId, index, result);
+							const workerId = `${index + 1}:${workers[index]?.agent ?? "worker"}`;
+							projection.workerStateChanged({
+								workflowId: jobId,
+								workerId,
+								status,
+								detail: result?.failure?.message,
+							});
+							if (result) {
+								projection.usageUpdated({ workflowId: jobId, workerId, usage: result.usage });
+								// Only the final response, which the projection caps to a short
+								// preview — never the message trace and never thinking content.
+								projection.workerOutput({ workflowId: jobId, workerId, text: getResultOutput(result) });
+							}
+							syncOverlay();
 						},
 						(message) => jobs.setError(jobId, message),
 						resolveModelEffort,
 						ctx.sessionManager?.getSessionId?.(),
+						{
+							settings,
+							// An explicit per-call budget overrides the user's default; a
+							// malformed one is dropped field by field rather than rejected.
+							budget: params.budget ? parseBudgetSpec(params.budget) : settings.defaultBudget,
+							// Supplied only when this session can actually ask. Its absence is
+							// what stops a non-interactive session from silently rewriting the
+							// user's working tree with a worker's changes.
+							askChannelFor: (workerIndex) => openChannel(jobId, workerIndex),
+							workerTransport: keepAlive ? persistentTransport(jobId) : undefined,
+							confirmWorktreeApply: ctx.hasUI
+								? async (request) => {
+									const scope = request.changedFiles.length === 1 ? "1 file" : `${request.changedFiles.length} files`;
+									const violations = request.ownershipViolations.length
+										? `\n\nOutside its declared paths:\n${request.ownershipViolations.map((file) => `  ${file}`).join("\n")}`
+										: "";
+									return await ctx.ui.confirm(
+										`Apply ${request.agentName}'s changes?`,
+										`${scope} changed (+${request.insertions}/-${request.deletions}) by worker ${request.workerIndex + 1} of job ${request.jobId}:\n${request.changedFiles
+											.slice(0, 20)
+											.map((file) => `  ${file}`)
+											.join("\n")}${request.changedFiles.length > 20 ? `\n  …and ${request.changedFiles.length - 20} more` : ""}${violations}\n\nDeclining keeps the worktree so nothing is lost.`,
+									);
+								}
+								: undefined,
+							onWorkerSpawn: (workerIndex, pid, sessionMarker) =>
+								store.update((state) => {
+									state.leases.push({ pid, workflowId: jobId, workerIndex, startedAt: Date.now(), sessionMarker });
+								}),
+							onWorkerExit: (workerIndex) =>
+								store.update((state) => {
+									state.leases = state.leases.filter(
+										(lease) => !(lease.workflowId === jobId && lease.workerIndex === workerIndex),
+									);
+								}),
+						},
 					),
 			});
 
+			noteWorkflowStarted(job, background ? completionPolicy : "synchronous");
+			if (keepAlive) {
+				// Recorded so subagent_send can rebuild the same worker identity and
+				// therefore land on the very child this job started.
+				persistentCalls.set(job.id, { agent: params.agent!, cwd: params.cwd, agentScope });
+			}
+
 			if (background) {
+				// Registered before any completion callback can run: jobs.start only
+				// schedules the run, so this still precedes it.
+				const parentTurnKey = coordinator.currentTurnKey();
+				workflowMeta.set(job.id, { policy: completionPolicy, parentTurnKey });
+				coordinator.start({ id: job.id, policy: completionPolicy, parentTurnKey });
+				recordWorkflowStarted(job, { policy: completionPolicy, parentTurnKey });
+				if (completionPolicy === "resume") {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Started background subagent job ${job.id} with completion policy resume. This delegation owns the final answer: do not perform the task yourself and do not answer it now. Acknowledge that the work is running and stop. Its result, together with every other resume job started in this turn, will be delivered back to you exactly once when all of them finish.`,
+							},
+						],
+						// Ask the agent to stop rather than answer over work it just
+						// delegated. Only effective when every result in the batch agrees,
+						// so the wording above still has to carry the contract.
+						terminate: true,
+						details: {
+							jobId: job.id,
+							mode,
+							agentScope,
+							projectAgentsDir: discovery.projectAgentsDir,
+							workflowStatus: "running",
+							results: [],
+						},
+					};
+				}
+				const delivery =
+					completionPolicy === "nextTurn"
+						? "A bounded summary will be attached to your next user turn."
+						: "Its results are not delivered automatically.";
 				return {
 					content: [
 						{
 							type: "text",
-							text: `Started background subagent job ${job.id}. The main agent can continue. Use /subagents to inspect it or /subagent-cancel ${job.id} to cancel it. Warning: write-capable background workers can race with main-thread edits; prefer read-only scouts and reviewers.`,
+							text: `Started background subagent job ${job.id}. This job owns the delegated task: do not perform it yourself and do not answer from your own work while it runs. ${delivery} Call subagent_wait to block until it finishes, or subagent_result with jobId ${job.id} to read a finished worker. Use /subagents to inspect it or /subagent-cancel ${job.id} to cancel it. Warning: write-capable background workers can race with main-thread edits; prefer read-only scouts and reviewers.`,
 						},
 					],
 					details: {
@@ -1307,6 +1369,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			}
 
 			const finished = await jobs.wait(job.id);
+			noteWorkflowFinished(finished);
 			if (finished?.result) return finished.result;
 			if (finished?.status === "cancelled") throw new Error(`Subagent job ${job.id} was cancelled.`);
 			throw new Error(finished?.error || `Subagent job ${job.id} failed.`);
