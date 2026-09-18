@@ -335,8 +335,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					"warning",
 				);
 				// Wake any wait covering this job, so a supervising agent learns about
-				// the question now rather than when its wait times out.
-				notifyQuestionWaiters(entry.jobId);
+				// the question now rather than when its wait times out. That wait's
+				// result carries the question, so it is already announced and must not
+				// also trigger the hidden follow-up below.
+				if (notifyQuestionWaiters(entry.jobId)) announcedQuestions.add(question.id);
 			}
 		}
 		// Retry unannounced questions after a transient send failure as well as
@@ -405,12 +407,17 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		return { promise, cancel: () => (waiter ? void questionWaiters.delete(waiter) : undefined) };
 	};
 
-	const notifyQuestionWaiters = (jobId: string) => {
-		for (const waiter of [...questionWaiters]) {
+	const notifyQuestionWaiters = (jobId: string): boolean => {
+		let notified = false;
+		for (const waiter of questionWaiters) {
 			if (!waiter.jobIds.has(jobId)) continue;
-			questionWaiters.delete(waiter);
+			// Keep the waiter registered until the wait tool has returned. A channel
+			// poll can collect several questions synchronously; each is included in
+			// that wait result and therefore suppresses its own hidden follow-up.
+			notified = true;
 			waiter.wake();
 		}
+		return notified;
 	};
 
 	interface AnswerOutcome {
@@ -506,7 +513,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			.filter(([, entry]) => wanted.has(entry.jobId))
 			.map(
 				([id, entry]) =>
-					`Job ${entry.jobId} worker ${entry.workerIndex + 1} is waiting for supervisor mediation.\nQuestion ${id}: ${entry.question.text}\nAn internal follow-up has been queued for the agent to answer it with subagent_answer.`,
+					`Job ${entry.jobId} worker ${entry.workerIndex + 1} is waiting for supervisor mediation.\nQuestion ${id}: ${entry.question.text}\nAnswer it with subagent_answer.`,
 			);
 	};
 

@@ -178,7 +178,7 @@ function waitTool(loaded: Loaded, ctx: any, jobIds: string[]): Promise<any> {
 	return loaded.tools.get("subagent_wait").execute("call-wait", { jobIds }, undefined, undefined, ctx);
 }
 
-test("a waiting agent is woken by the question and can answer it without any human", { skip: IS_WINDOWS }, async () => {
+test("a wait active before a question wakes without a duplicate hidden follow-up", { skip: IS_WINDOWS }, async () => {
 	await withSandbox(undefined, { FAKE_PI_ASK: "Should I use approach A or approach B?" }, async (loaded, ctx) => {
 		const jobId = await startBackground(loaded, ctx, "asker", "decide the approach");
 
@@ -194,6 +194,15 @@ test("a waiting agent is woken by the question and can answer it without any hum
 		assert.equal(pending[0].worker, 1);
 		assert.match(pending[0].text, /approach A or approach B/);
 		assert.match(waited.content[0].text, /subagent_answer/, "the text should tell the agent how to answer");
+
+		// The explicit wait was active when the worker asked, so its result is the
+		// announcement. Let queued microtasks run to catch a stale hidden follow-up.
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		assert.equal(
+			loaded.sent.filter((entry) => entry.message.customType === "subagent-supervisor-question").length,
+			0,
+			"a question returned by subagent_wait must not also wake the supervisor",
+		);
 
 		const answered = await loaded.tools
 			.get("subagent_answer")
