@@ -16,12 +16,11 @@ import {
 	SubagentsOverlayComponent,
 } from "../src/dashboard/overlay.ts";
 
-function noopCallbacks(): OverlayCallbacks & { calls: { cancel: string[]; answer: string[]; steer: string[] } } {
-	const calls = { cancel: [] as string[], answer: [] as string[], steer: [] as string[] };
+function noopCallbacks(): OverlayCallbacks & { calls: { cancel: string[]; steer: string[] } } {
+	const calls = { cancel: [] as string[], steer: [] as string[] };
 	return {
 		calls,
 		onCancel: (id) => calls.cancel.push(id),
-		onAnswer: (id) => calls.answer.push(id),
 		onSteer: (id) => calls.steer.push(id),
 	};
 }
@@ -140,38 +139,34 @@ test("enter does nothing when no workflow is selected because the list is empty"
 });
 
 // -------------------------------------------------------------------------------------------
-// c / a / s callbacks, only when a workflow is actually selected
+// c / s callbacks, only when a workflow is actually selected
 // -------------------------------------------------------------------------------------------
 
-test("c, a, and s invoke onCancel, onAnswer, and onSteer with the selected workflow's id", () => {
+test("c and s invoke onCancel and onSteer with the selected workflow's id", () => {
 	const snapshot = threeWorkflowSnapshot();
 	const callbacks = noopCallbacks();
 	const state = { ...OVERLAY_INITIAL_STATE, selectedIndex: 1 };
 
 	reduceOverlayKey(state, "c", snapshot.workflows, callbacks);
-	reduceOverlayKey(state, "a", snapshot.workflows, callbacks);
 	reduceOverlayKey(state, "s", snapshot.workflows, callbacks);
 
 	assert.deepEqual(callbacks.calls.cancel, ["wf-1"]);
-	assert.deepEqual(callbacks.calls.answer, ["wf-1"]);
 	assert.deepEqual(callbacks.calls.steer, ["wf-1"]);
 });
 
-test("c, a, and s do not fire their callbacks when there is no workflow to select", () => {
+test("c and s do not fire their callbacks when there is no workflow to select", () => {
 	const projection = new DashboardProjection(() => 0);
 	const callbacks = noopCallbacks();
 	const workflows = projection.snapshot().workflows;
 
 	reduceOverlayKey(OVERLAY_INITIAL_STATE, "c", workflows, callbacks);
-	reduceOverlayKey(OVERLAY_INITIAL_STATE, "a", workflows, callbacks);
 	reduceOverlayKey(OVERLAY_INITIAL_STATE, "s", workflows, callbacks);
 
 	assert.deepEqual(callbacks.calls.cancel, []);
-	assert.deepEqual(callbacks.calls.answer, []);
 	assert.deepEqual(callbacks.calls.steer, []);
 });
 
-test("c, a, and s act on the currently selected workflow even after the selection has moved", () => {
+test("c and s act on the currently selected workflow even after the selection has moved", () => {
 	const snapshot = threeWorkflowSnapshot();
 	const callbacks = noopCallbacks();
 	let state = OVERLAY_INITIAL_STATE;
@@ -243,6 +238,20 @@ test("a worker with a full page of attempts, questions, and output stays within 
 	const lines = renderOverlayLines(state, projection.snapshot(), { maxRows: 15, width: 80 });
 
 	assert.ok(lines.length <= 15, `expected at most 15 rows, got ${lines.length}`);
+});
+
+test("worker question text is private to the main agent and not rendered in the user overlay", () => {
+	const projection = new DashboardProjection(() => 0);
+	projection.workflowStarted({ workflowId: "wf", policy: "resume" });
+	projection.workerQuestionAsked({
+		workflowId: "wf",
+		workerId: "worker",
+		questionId: "secret-id",
+		text: "Which production credential should I use?",
+	});
+	const rendered = renderWorkflowDetailLines(projection.snapshot().details.wf, "wf").join("\n");
+	assert.match(rendered, /queued privately for the main agent/);
+	assert.doesNotMatch(rendered, /production credential|secret-id/);
 });
 
 test("every rendered line is truncated to the requested width", () => {

@@ -113,7 +113,7 @@ async function withSandbox(
 	setEnv("PI_CODING_AGENT_DIR", root);
 	setEnv("FAKE_PI_LOG", logPath);
 	// Never inherit another suite's behaviour switches.
-	for (const key of ["FAKE_PI_HANG", "FAKE_PI_HANG_IF_TASK_CONTAINS", "FAKE_PI_ASK", "FAKE_PI_MESSAGES", "FAKE_PI_ECHO_TASK", "FAKE_PI_FAIL_IF_TASK_CONTAINS", "FAKE_PI_ATTEMPTS_FILE", "FAKE_PI_FAIL_ATTEMPTS"]) {
+	for (const key of ["FAKE_PI_HANG", "FAKE_PI_HANG_IF_TASK_CONTAINS", "FAKE_PI_ASK", "FAKE_PI_ECHO_TASK", "FAKE_PI_FAIL_IF_TASK_CONTAINS", "FAKE_PI_ATTEMPTS_FILE", "FAKE_PI_FAIL_ATTEMPTS"]) {
 		setEnv(key, undefined);
 	}
 	for (const [key, value] of Object.entries(options.env ?? {})) setEnv(key, value);
@@ -248,10 +248,7 @@ test("a met quorum completes the job and stops the tasks that had not run", { sk
 
 test("reaching the quorum stops the siblings that are still running", { skip: IS_WINDOWS }, async () => {
 	await withSandbox(
-		// The stragglers would run until the deadline; the quorum is what has to
-		// end them, and the deadline is only here so a regression fails instead of
-		// hanging the test runner.
-		{ env: { FAKE_PI_HANG_IF_TASK_CONTAINS: "straggler" }, settings: { workerDeadlineMs: 8000 } },
+		{ env: { FAKE_PI_HANG_IF_TASK_CONTAINS: "straggler" } },
 		async (loaded, ctx) => {
 			const startedAt = Date.now();
 			const result = await runJob(loaded, ctx, {
@@ -266,7 +263,7 @@ test("reaching the quorum stops the siblings that are still running", { skip: IS
 			const elapsed = Date.now() - startedAt;
 
 			assert.equal(result.details.workflowStatus, "completed");
-			assert.ok(elapsed < 5000, `the job should end when the quorum is met, not at the deadline (took ${elapsed}ms)`);
+			assert.ok(elapsed < 5000, `the job should end when the quorum is met (took ${elapsed}ms)`);
 			for (const index of [2, 3]) {
 				const stopped = resultFor(result.details, index);
 				assert.equal(stopped.failure?.kind, "cancelled", `worker ${index + 1} should have been stopped, got ${JSON.stringify(stopped.failure)}`);
@@ -317,20 +314,6 @@ test("retries stop at the allowance and the last failure is what gets reported",
 	});
 });
 
-test("a worker that ran out of time is not retried, however many retries were allowed", { skip: IS_WINDOWS }, async () => {
-	await withSandbox(
-		{ env: { FAKE_PI_HANG: "1" }, settings: { workerDeadlineMs: 400 } },
-		async (loaded, ctx, sandbox) => {
-			const result = await runJob(loaded, ctx, { agent: "helper", task: "hangs forever", retries: 3 });
-
-			assert.equal(result.details.workflowStatus, "failed");
-			assert.equal(resultFor(result.details, 0).failure.kind, "timeout");
-			// Retrying a wall-clock timeout only buys the same timeout again, at
-			// double the cost — the policy must refuse it.
-			assert.equal(sandbox.spawns().length, 1, "a timeout must not be retried");
-		},
-	);
-});
 
 test("a role the user mapped overrides the agent's own model, and an unmapped role changes nothing", { skip: IS_WINDOWS }, async () => {
 	await withSandbox(

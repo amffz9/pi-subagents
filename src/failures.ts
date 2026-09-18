@@ -7,8 +7,6 @@ export type FailureKind =
 	| "model"
 	| "cancelled"
 	| "config"
-	| "timeout"
-	| "budget"
 	/** Never ran: a task it declared `needs` on failed, so its input never existed. */
 	| "dependency";
 

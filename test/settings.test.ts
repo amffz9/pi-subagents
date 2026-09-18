@@ -43,7 +43,6 @@ test("loadSettings accepts a fully valid file", () => {
 			process.env.PI_CODING_AGENT_DIR!,
 			JSON.stringify({
 				confirmProjectAgents: "never",
-				workerDeadlineMs: 60_000,
 				maxStderrBytes: 4096,
 				maxMessageBytes: 1024 * 1024,
 				maxChainPreviousBytes: 8192,
@@ -53,42 +52,27 @@ test("loadSettings accepts a fully valid file", () => {
 		);
 		assert.deepEqual(loadSettings(), {
 			confirmProjectAgents: "never",
-			workerDeadlineMs: 60_000,
 			maxStderrBytes: 4096,
 			maxMessageBytes: 1024 * 1024,
 			maxChainPreviousBytes: 8192,
-			defaultBudget: {},
 			piCommand: "/usr/local/bin/pi",
 			roles: { reviewer: { model: "opus", effort: "high" } },
 		});
 	});
 });
 
-test("invalid confirmProjectAgents falls back to default while siblings are honored", () => {
-	withAgentDir(() => {
-		writeSettings(
-			process.env.PI_CODING_AGENT_DIR!,
-			JSON.stringify({ confirmProjectAgents: "sometimes", workerDeadlineMs: 5000 }),
-		);
-		const settings = loadSettings();
-		assert.equal(settings.confirmProjectAgents, "always");
-		assert.equal(settings.workerDeadlineMs, 5000);
-	});
-});
 
 test("non-numeric or non-positive numeric fields fall back to their defaults independently", () => {
 	withAgentDir(() => {
 		writeSettings(
 			process.env.PI_CODING_AGENT_DIR!,
 			JSON.stringify({
-				workerDeadlineMs: "not a number",
 				maxStderrBytes: 0,
 				maxMessageBytes: -5,
 				maxChainPreviousBytes: Number.POSITIVE_INFINITY,
 			}),
 		);
 		const settings = loadSettings();
-		assert.equal(settings.workerDeadlineMs, DEFAULT_SETTINGS.workerDeadlineMs);
 		assert.equal(settings.maxStderrBytes, DEFAULT_SETTINGS.maxStderrBytes);
 		assert.equal(settings.maxMessageBytes, DEFAULT_SETTINGS.maxMessageBytes);
 		assert.equal(settings.maxChainPreviousBytes, DEFAULT_SETTINGS.maxChainPreviousBytes);
@@ -100,24 +84,23 @@ test("numeric fields are clamped to their maxima", () => {
 		writeSettings(
 			process.env.PI_CODING_AGENT_DIR!,
 			JSON.stringify({
-				workerDeadlineMs: 999 * 60 * 60 * 1000,
 				maxStderrBytes: 999 * 1024 * 1024,
 				maxMessageBytes: 999 * 1024 * 1024,
 				maxChainPreviousBytes: 999 * 1024 * 1024,
 			}),
 		);
 		const settings = loadSettings();
-		assert.equal(settings.workerDeadlineMs, 24 * 60 * 60 * 1000);
 		assert.equal(settings.maxStderrBytes, 1024 * 1024);
 		assert.equal(settings.maxMessageBytes, 64 * 1024 * 1024);
 		assert.equal(settings.maxChainPreviousBytes, 8 * 1024 * 1024);
 	});
 });
 
+
 test("numeric fields are rounded to integers", () => {
 	withAgentDir(() => {
-		writeSettings(process.env.PI_CODING_AGENT_DIR!, JSON.stringify({ workerDeadlineMs: 1500.6 }));
-		assert.equal(loadSettings().workerDeadlineMs, 1501);
+		writeSettings(process.env.PI_CODING_AGENT_DIR!, JSON.stringify({ maxStderrBytes: 1500.6 }));
+		assert.equal(loadSettings().maxStderrBytes, 1501);
 	});
 });
 
@@ -196,33 +179,9 @@ test("loadSettings never throws when the file is unreadable (a directory in its 
 	});
 });
 
-test("the default budget is empty so no workflow is capped unless the user asks", () => {
-	withAgentDir(() => {
-		assert.deepEqual(loadSettings().defaultBudget, {});
-	});
-});
 
-test("a configured default budget is validated and clamped like any other budget", () => {
-	withAgentDir((root) => {
-		writeSettings(root, JSON.stringify({ defaultBudget: { maxCostUsd: 2.5, maxTurns: 40.6, maxTokens: -1, maxWallMs: "nope" } }));
-		assert.deepEqual(loadSettings().defaultBudget, { maxCostUsd: 2.5, maxTurns: 41 });
-	});
-});
 
-test("a malformed default budget falls back to no budget rather than breaking the session", () => {
-	withAgentDir((root) => {
-		writeSettings(root, JSON.stringify({ defaultBudget: "unlimited" }));
-		assert.deepEqual(loadSettings().defaultBudget, {});
-	});
-});
 
-test("mutating a loaded default budget cannot corrupt the defaults for the next load", () => {
-	withAgentDir(() => {
-		const first = loadSettings();
-		first.defaultBudget.maxCostUsd = 0.01;
-		assert.deepEqual(loadSettings().defaultBudget, {});
-	});
-});
 
 test("the default roles map is empty so no role is routed unless the user configures it", () => {
 	withAgentDir(() => {
@@ -232,11 +191,10 @@ test("the default roles map is empty so no role is routed unless the user config
 
 test("a malformed roles value falls back to {} while sibling fields still load", () => {
 	withAgentDir((root) => {
-		writeSettings(root, JSON.stringify({ roles: "everything-to-opus", confirmProjectAgents: "never", workerDeadlineMs: 5000 }));
+		writeSettings(root, JSON.stringify({ roles: "everything-to-opus", confirmProjectAgents: "never" }));
 		const settings = loadSettings();
 		assert.deepEqual(settings.roles, {});
 		assert.equal(settings.confirmProjectAgents, "never");
-		assert.equal(settings.workerDeadlineMs, 5000);
 	});
 });
 

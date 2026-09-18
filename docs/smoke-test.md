@@ -34,10 +34,10 @@ of these:
 
 | Check | Expected |
 | --- | --- |
-| Type `/subagent` in the TUI | `/subagents`, `/subagent-usage`, `/subagent-cancel`, `/subagent-answer`, `/subagent-steer` |
-| Ask Pi what subagent tools it has | `subagent`, `subagent_result`, `subagent_wait`, `subagent_send`, `subagent_stop` |
+| Type `/subagent` in the TUI | `/subagents`, `/subagent-usage`, `/subagent-cancel`, `/subagent-steer` |
+| Ask Pi what subagent tools it has | `subagent`, `subagent_result`, `subagent_wait`, `subagent_send`, `subagent_answer`, `subagent_stop` |
 
-If `/subagent-answer` is missing, you are still on the published copy.
+If the `subagent_answer` tool is missing, you are still on the published copy.
 
 To go back afterwards: `pi remove .` then `pi install git:github.com/amffz9/pi-subagents`.
 
@@ -54,18 +54,15 @@ default.
 
 ## Cost
 
-Write `~/.pi/agent/pi-subagents.json` before you start, so a runaway smoke test
-cannot spend more than you intended:
+Choose a cheap model through role routing rather than imposing a global time or turn cap:
 
 ```json
 {
-  "defaultBudget": { "maxCostUsd": 2, "maxTurns": 40 },
-  "workerDeadlineMs": 300000,
   "roles": { "cheap": { "model": "<a cheap model id>", "effort": "low" } }
 }
 ```
 
-Budgets are off by default, so this file is also check 8's fixture.
+Workers run until they complete, are cancelled, or the session shuts down.
 
 ---
 
@@ -75,32 +72,28 @@ Each check gives you something to say to Pi (it decides the tool call) or an
 exact tool input if you want to drive it directly. "Watch for" is what proves
 the feature; "Regression looks like" is what a broken build does instead.
 
-### 1. Quiet completion (the default)
+### 1. Resume completion (the default)
 
-Say: *"Use a subagent to have smoke-scout summarize what src/jobs.ts does. Then
-just tell me the job id — don't answer the question yourself."*
+Say: *"Use a subagent to have smoke-scout summarize what src/jobs.ts does. Don't answer the question yourself."*
 
-- **Watch for:** the tool returns a job id immediately; the status line shows an
-  active job; when it finishes, **nothing** enters the conversation and the
-  agent does not start talking on its own.
-- **Then:** ask Pi to collect it with `subagent_wait`. Only now should the
-  result appear.
-- **Regression looks like:** the agent spontaneously answers when the job
-  finishes — that is the duplicate-answer bug this release exists to fix.
+- **Watch for:** the tool returns a job id immediately and terminates the current agent run; the compact status line shows an active job. When it finishes, exactly one synthesis message resumes the main agent.
+- **Regression looks like:** the agent calls `subagent_wait`, answers before the worker finishes, or never resumes.
 
 ### 2. Several jobs finishing at once
 
-Start three background jobs in one turn (three different files for
-`smoke-scout`). Wait quietly.
+Start three workers in one parallel `subagent` call (three different files for `smoke-scout`).
 
-- **Watch for:** three completions, zero unsolicited turns, one status line
-  counting them down.
-- **Regression looks like:** three separate assistant messages.
+- **Watch for:** the delegating turn stops, the compact status counts workers down, and all three results produce one synthesis turn.
+- **Regression looks like:** a wait call or three separate assistant messages.
 
-### 3. `resume`: the delegation owns the answer
+### 3. Explicit `notify`: detached work
 
-Say: *"Delegate this to two smoke-scout subagents with completion 'resume': one
-maps src/store.ts, one maps src/outbox.ts. Don't answer yourself."*
+Say: *"Start a smoke-scout job with completion 'notify' to map src/store.ts. Only report its job id."*
+
+- **Watch for:** completion updates the UI but does not wake the model. Ask Pi to retrieve the completed result with `subagent_result`, or explicitly exercise `subagent_wait` for this notify job.
+- **Regression looks like:** notify wakes an unsolicited model turn.
+
+Then verify the resume race policy. Say: *"Delegate this to two smoke-scout workers with completion 'resume': one maps src/store.ts, one maps src/outbox.ts. Don't answer yourself."*
 
 - **Watch for:** the tool result tells the agent the delegation owns the answer
   and it should stop. When **both** finish, exactly **one** synthesis message
@@ -121,8 +114,8 @@ Start a couple of jobs, then run `/subagents`.
 - **Check the redaction:** no thinking content, no system prompts, no full task
   bodies — previews only.
 - **Also check the main screen:** a compact status count and nothing else. No
-  task text above the editor.
-- **Regression looks like:** the old text listing (means the overlay failed to
+  task text or persistent side pane should appear.
+- **Regression looks like:** the text fallback in a TUI session (means the overlay failed to
   open), or task text leaking onto the main screen.
 
 ### 5. Cancellation
@@ -149,32 +142,17 @@ again in the same project and resume the session.
 With a finished parallel job, ask Pi to fetch one worker's full response by job
 id and worker number, then to page through a long one with `offset`/`limit`.
 
-### 8. Budgets
 
-With `defaultBudget` set as above, run a job you expect to exceed it (a big
-multi-file review with `maxCostUsd` set very low, e.g. `0.01`).
+### 8. Worker asks a question
 
-- **Watch for:** the workflow stops, the failure reason names the limit and the
-  observed value, and siblings stop too rather than continuing to spend.
+Say: *"Delegate to smoke-asker in the background: it should ask whether to use approach A or approach B, then report what it concluded."*
 
-### 9. Worker asks a question
+- **Watch for:** the delegating turn stops. The worker's question privately wakes the main agent, which calls `subagent_answer` and stops again without `subagent_wait`. The worker continues and the normal completion turn reports that it was told to take approach B.
+- **User mediation check:** make the worker ask a question that genuinely requires your preference. The main agent should ask you normally, then relay your response itself; the worker must never address you directly.
+- **No-timeout check:** leave a question unanswered for longer than the old timeout and confirm the worker remains waiting until answered or cancelled.
+- **Regression looks like:** a notification telling you to run `/subagent-answer`, the main agent calling `subagent_wait`, or the worker timing out by default.
 
-Say: *"Delegate to smoke-asker in the background: it should ask whether to use
-approach A or approach B. Wait for it, answer its question yourself, and report
-what it concluded."*
-
-- **Watch for:** the agent's `subagent_wait` returning within seconds — not at
-  its timeout — with the question and its id; the agent then calling
-  `subagent_answer` and waiting again; the worker's final response saying it was
-  told to take approach B. **No human command, and no copied question id.**
-- **Then the human path:** run it again and answer with
-  `/subagent-answer <id> use approach B` from the notification instead. Both must
-  work, and answering twice must report that the first answer already won.
-- **Regression looks like:** the worker reporting that `ask_supervisor` was not
-  available; the wait sitting until its timeout instead of waking; or the agent
-  emitting a literal `<question-id>` because it could not see the real one.
-
-### 10. Persistent worker
+### 9. Persistent worker
 
 Say: *"Start a keepAlive subagent job with smoke-echo and ask it to remember the
 word 'pineapple'."* Then: *"Use subagent_send on that job to ask what word it was
@@ -189,7 +167,7 @@ told to remember."*
 - **Finally:** `subagent_stop` the job and confirm the process is gone. Also
   confirm that quitting Pi with a live persistent worker kills it.
 
-### 11. Worktree isolation
+### 10. Worktree isolation
 
 Worktree isolation requires a clean tracked baseline, so it cannot be exercised
 in a repository with uncommitted work — the refusal fires before anything
@@ -218,7 +196,7 @@ Give each `paths` covering only its own file."*
   from a dead session are removed at the next session start; ones holding
   changes are kept and reported.
 
-### 12. Task dependencies and named outputs
+### 11. Task dependencies and named outputs
 
 Say: *"Run three parallel subagents: one maps src/scheduler.ts as id 'a', one
 maps src/retry.ts as id 'b', and a third that needs both and reviews
@@ -230,7 +208,7 @@ maps src/retry.ts as id 'b', and a third that needs both and reviews
   whole job must be refused **before anything spawns** — no child processes, no
   spend.
 
-### 13. Quorum
+### 12. Quorum
 
 Say: *"Run three smoke-scout subagents on the same question with quorum 2."*
 
@@ -238,14 +216,14 @@ Say: *"Run three smoke-scout subagents on the same question with quorum 2."*
   reported as stopped, not failed; total time is bounded by the second finisher,
   not the slowest.
 
-### 14. Retries
+### 13. Retries
 
 Hard to trigger on purpose with a healthy provider — the automated suite covers
 the policy. If you want to see it live, point `piCommand` at a script that exits
 non-zero on its first run, or simply confirm a job with `retries: 2` behaves
 identically to one without when nothing fails.
 
-### 15. Role routing
+### 14. Role routing
 
 With the `roles` map from [Cost](#cost) configured, run the same agent twice:
 once with `role: "cheap"`, once with a role you have **not** configured.
@@ -254,7 +232,7 @@ once with `role: "cheap"`, once with a role you have **not** configured.
   unconfigured role runs on the agent's own model. A role the model invents must
   never change which model runs.
 
-### 16. Project-local agents
+### 15. Project-local agents
 
 Copy one smoke agent into `.pi/agents/` in a test project and delegate with
 `agentScope: "both"`.

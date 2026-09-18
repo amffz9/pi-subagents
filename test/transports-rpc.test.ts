@@ -117,7 +117,6 @@ interface ParamsOverrides {
 function makeParams(overrides: ParamsOverrides): WorkerCallParams {
 	const settings: SubagentSettings = {
 		...DEFAULT_SETTINGS,
-		defaultBudget: { ...DEFAULT_SETTINGS.defaultBudget },
 		piCommand: FAKE_PI_RPC_PATH,
 		...overrides.settings,
 	};
@@ -298,14 +297,17 @@ test("a malformed JSONL line from the child is ignored rather than fatal", { ski
 	});
 });
 
-test("a worker idle beyond its configured timeout shuts itself down", { skip: IS_WINDOWS, timeout: 10_000 }, async () => {
+test("an idle worker remains alive until explicitly stopped", { skip: IS_WINDOWS, timeout: 10_000 }, async () => {
 	await withSandbox(async ({ root, logPath }) => {
-		const transport = new RpcWorkerTransport({ idleTimeoutMs: 200 });
-		const result = await transport.run(makeParams({ cwd: root, task: "say hello" }));
-		assert.equal(result.failure, undefined);
-		const pid = readLog(logPath).find((r) => r.kind === "spawn")?.pid;
-		assert.ok(pid, "expected a spawn record with a pid");
-		await poll(() => !processGroupExists(pid as number), { timeoutMs: 8_000 });
+		const transport = new RpcWorkerTransport();
+		try {
+			const result = await transport.run(makeParams({ cwd: root, task: "say hello" }));
+			assert.equal(result.failure, undefined);
+			const pid = readLog(logPath).find((r) => r.kind === "spawn")?.pid;
+			assert.ok(pid, "expected a spawn record with a pid");
+			await new Promise((resolve) => setTimeout(resolve, 250));
+			assert.equal(processGroupExists(pid as number), true);
+		} finally { await transport.stopAll(); }
 	});
 });
 

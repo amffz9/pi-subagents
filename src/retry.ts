@@ -9,13 +9,9 @@
  *     be noise (a busy host, a flaky connection, a momentary provider hiccup).
  *   - "unknown-agent" and "config" are NOT retried: both are deterministic given the same inputs —
  *     the agent name still won't resolve, the config is still malformed — so a second attempt fails
- *     identically and only burns budget.
+ *     identically and only wastes another attempt.
  *   - "cancelled" is NOT retried: the user (or an ancestor task) said stop; retrying would override
  *     that decision.
- *   - "budget" is NOT retried: retrying is precisely the thing the budget forbids. Retrying a
- *     budget breach to "fix" it is a contradiction.
- *   - "timeout" is NOT retried: a task that exhausted its wall-clock deadline will almost certainly
- *     do so again, at double the cost (the original attempt's time plus the retry's).
  *   - "dependency" is NOT retried: its input never existed because an upstream task it `needs`
  *     failed, so there is nothing new to try — the fix (if any) is upstream.
  */
@@ -41,8 +37,6 @@ export function isRetryableFailure(kind: FailureKind): boolean {
 		case "unknown-agent":
 		case "config":
 		case "cancelled":
-		case "budget":
-		case "timeout":
 		case "dependency":
 			return false;
 	}

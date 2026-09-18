@@ -5,21 +5,21 @@ A [Pi](https://github.com/earendil-works/pi) extension that delegates work to sp
 ## Features
 
 - Single-agent, parallel, and sequential chain workflows
-- Background jobs that are quiet by default, an optional bounded next-turn summary, `subagent_wait` for on-demand collection, and an optional synchronous mode
+- Nonblocking background jobs that resume the main agent once by default, plus explicit detached and next-turn completion policies
 - Up to 8 tasks per parallel workflow, with 4 child processes running concurrently
 - Live TUI status, job inspection, cancellation, and height-limited expanded result previews
-- Concrete failure reasons for unknown agents, process exits, timeouts, cancellations, and model errors
+- Concrete failure reasons for unknown agents, process exits, cancellations, and model errors
 - Per-agent model, normalized thinking effort, tool, and system-prompt configuration
 - User-level agents by default, with trusted-project opt-in support for project agents
 - Cross-platform process-tree cancellation and per-agent token/cost usage reporting
 - Stable, isolated child session identities for provider prompt-cache reuse
-- Isolated child processes with per-worker wall-clock deadlines and bounded stderr/message/chain-output retention
+- Isolated child processes with bounded stderr/message/chain-output retention
 - Persistent workers (`keepAlive`) that stay alive between prompts, continued with `subagent_send`
-- A worker ask/answer channel: a delegated agent can ask a blocking question, and either the main agent or the user can answer it
+- An agent-mediated worker question channel: delegated agents wait for answers from the main agent without involving the user directly
 - Opt-in git worktree isolation for parallel writers, with a confirmed compare-and-swap apply
 - Task dependencies with named outputs, quorum/partial success, bounded retries, and user-controlled per-role model routing
-- A `/subagents` overlay over a bounded, redacted read model, with a text fallback where there is no TUI
-- User-controlled settings file (`pi-subagents.json`) for confirmation policy, budgets, and resource bounds
+- An interactive `/subagents` overlay over a bounded, redacted read model, with a text fallback outside the TUI
+- User-controlled settings file (`pi-subagents.json`) for confirmation policy and resource bounds
 
 ## Requirements
 
@@ -115,11 +115,11 @@ Ask Pi naturally, or have it call the `subagent` tool directly.
 
 The default `background: true` returns a job ID immediately. The optional `completion` parameter controls how the finished job reports back:
 
-- `"notify"` (default) — the TUI status and job list update; nothing enters the model's context and no turn is triggered, so several jobs finishing in a row can no longer each provoke a separate unsolicited answer.
+- `"resume"` (default) — the delegation owns the answer. Stop immediately after starting it; when every resume delegation from that turn finishes, one bounded synthesis packet wakes the agent exactly once.
 - `"nextTurn"` — additionally attaches one bounded summary to the user's next turn, using Pi's `deliverAs: "nextTurn"` delivery, which still never wakes the agent on its own.
-- `"resume"` — for delegations whose answer belongs to the subagent rather than the main agent. The tool result says so explicitly and asks the agent to stop rather than answer the delegated question itself. When every resume delegation started by that turn has finished, the extension delivers one synthesis message and triggers exactly one turn. Three parallel resume jobs produce one answer, not three. If the user has started something else in the meantime, the result is downgraded to next-turn delivery instead of interrupting the new request; if the agent is busy, it waits for a safe moment.
+- `"notify"` — detached work: the TUI status and job list update but no model turn is triggered. This is the only policy intended for explicit `subagent_wait`.
 
-Either way, call `subagent_wait` to block until jobs finish, or `subagent_result` to read a finished worker's full response — that's how delegated work gets collected now that completions are quiet. Completion messages persisted to the session file carry only bounded per-worker summaries (about 2 KiB each), never the full child message trace or stderr; the full response stays retrievable through `subagent_result`. Background execution requires a persistent TUI or RPC session; print and JSON sessions reject background calls with instructions to retry using `background: false`.
+Never call `subagent_wait` for a resume job: its completion is delivered automatically. Launch a resume delegation as the only tool in that assistant tool-call batch, combining parallel workers into one `subagent` call, because Pi honors `terminate: true` only when every tool result in the batch terminates. Use `subagent_wait` only for an explicit `completion:"notify"` job; `subagent_result` remains available to retrieve a completed worker's full response. Completion messages persisted to the session file carry only bounded per-worker summaries (about 2 KiB each), never the full child message trace or stderr; the full response stays retrievable through `subagent_result`. Background execution requires a persistent TUI or RPC session; print and JSON sessions reject background calls with instructions to retry using `background: false`.
 
 Each child uses Pi 0.84.x's supported `--no-session --session-id <stable-id>` mode. The deterministic, OpenAI-safe ID is based on its resolved cwd, parent session identity, agent name and prompt, explicit model (when configured), and tools—not its task. An agent without `model` lets the child CLI resolve its own default, so its ID deliberately uses a stable child-default marker rather than claiming the parent model. An empty `tools` list and an omitted `tools` field are likewise distinct child configurations and do not share a cached session identity. A temporary directory is used only for an appended system-prompt file and is removed after completion.
 
@@ -128,12 +128,15 @@ Each child uses Pi 0.84.x's supported `--no-session --session-id <stable-id>` mo
 ```json
 {
   "jobIds": ["sa-example-1"],
-  "mode": "all",
-  "timeoutMs": 120000
+  "mode": "all"
 }
 ```
 
-`subagent_wait` blocks until the named jobs finish, or every currently active job when `jobIds` is omitted. `mode: "all"` (default) waits for every requested job; `"any"` returns as soon as one finishes. `timeoutMs` defaults to 120000 and is capped at 600000; a timeout reports progress instead of failing, and the jobs keep running in the background — call `subagent_wait` again to keep waiting.
+`subagent_wait` blocks until the named notify jobs finish, or every currently active notify job when `jobIds` is omitted. `mode: "all"` (default) waits for every requested job; `"any"` returns as soon as one finishes. Active resume jobs are skipped rather than blocking the main conversation.
+
+### Worker questions
+
+Background workers that call `ask_supervisor` are mediated by Pi: the extension batches a hidden follow-up to wake the main agent, which answers through `subagent_answer` without waiting again. Questions wait until the supervising agent answers or the job is cancelled; there is no default question timeout. The user is never asked to relay worker answers—if user input is genuinely required, the main agent asks for it and relays the decision. Synchronous jobs do not receive an ask channel because the calling tool is already blocking and could not mediate it safely.
 
 ### Synchronous job
 
@@ -216,7 +219,7 @@ The whole job is refused before anything is spawned if a `needs` names an unknow
 
 ### Retries
 
-Any task, chain step, or single job may set `retries` (0–3, default 0). Only transient failures are retried — a child that could not spawn, one whose process died, or a provider error. A timeout, a budget breach, a cancellation, an unknown agent and a configuration error are never retried: the second attempt would fail identically, at double the cost. Retries back off exponentially with jitter, and a cancellation during the backoff ends the attempts immediately. A result that needed retries records how many.
+Any task, chain step, or single job may set `retries` (0–3, default 0). Only transient failures are retried — a child that could not spawn, one whose process died, or a provider error. A cancellation, an unknown agent and a configuration error are never retried: the second attempt would fail identically, at double the cost. Retries back off exponentially with jitter, and a cancellation during the backoff ends the attempts immediately. A result that needed retries records how many.
 
 ### Role routing
 
@@ -272,23 +275,21 @@ Each task may set `cwd`. Single mode can set `cwd` at the top level.
 
 `subagent_send` also accepts `delivery: "steer"`, which interrupts a worker that is running right now: the message is delivered after its current tool calls and before its next model call, and the call returns immediately instead of waiting for a reply. Steering an idle worker is refused rather than silently queued, since the child would swallow it. From the TUI, `/subagent-steer <job-id> <text>` does the same thing.
 
-Call `subagent_stop` with the job id when you are done — a persistent worker's process stays resident until it is stopped, its idle timeout expires, or the session ends. `keepAlive` applies to single-agent jobs only; a parallel or chain job has no single worker for `subagent_send` to address.
+Call `subagent_stop` with the job id when you are done — a persistent worker's process stays resident until it is stopped or the session ends. `keepAlive` applies to single-agent jobs only; a parallel or chain job has no single worker for `subagent_send` to address.
 
 ### Asking the supervising session a question
 
-A delegated agent can call `ask_supervisor` to ask a blocking question when its task is genuinely ambiguous. Either the main agent or you can answer it.
-
-For the main agent, `subagent_wait` returns as soon as a worker asks — it does not wait for the timeout — carrying the question and its id into context. The loop is: wait, answer with `subagent_answer`, wait again.
+A background delegated agent can call `ask_supervisor` when its task is genuinely ambiguous. The extension privately batches pending questions into a hidden main-agent follow-up. The main agent answers each one with `subagent_answer`, then stops; it never calls `subagent_wait` or asks the user to operate a worker channel directly.
 
 ```json
 { "jobId": "sa-example-1", "questionId": "14nr-1", "text": "use approach B" }
 ```
 
-`questionId` is optional when the job has exactly one worker waiting; when several are, the tool lists them rather than guessing. For you, `/subagent-answer <question-id> <text>` does the same thing from the TUI, and the question also appears in `/subagents` with its id. Both paths share one implementation, and the first answer wins — a second one is told the question is already answered rather than writing a reply nobody reads.
+`questionId` is optional when the job has exactly one worker waiting; when several are pending, the main agent names each one explicitly. If a decision genuinely requires user input, the main agent asks the user in the normal conversation and later relays the answer itself.
 
-A worker blocked this way is still running and still owns its deadline, so "waiting for supervisor" is shown as derived state rather than a worker status; nothing downstream treats it as finished. Note that a **synchronous** job (`background: false`) blocks the main agent inside the tool call, so only you can answer that one.
+A blocked worker remains running and waits indefinitely by default, until the main agent answers, the job is cancelled, or the session shuts down. Synchronous jobs receive no ask channel because their tool call cannot yield control for agent mediation.
 
-Each worker gets a private channel directory; questions and answers are size-capped and bounded in number. Pi's `--tools` allowlist covers extension tools, so an agent that restricts its `tools` gets `ask_supervisor` added to its allowlist automatically. An agent configured with `tools: []` runs with `--no-tools`, which disables every tool including this one, so it gets no channel and is told so rather than waiting on an answer that could never arrive.
+Each worker gets a private channel directory; questions and answers are size-capped and bounded in number. Pi's `--tools` allowlist covers extension tools, so an agent that restricts its `tools` gets `ask_supervisor` added automatically. An agent configured with `tools: []` runs with `--no-tools`, so it gets no channel and is told so rather than waiting on an answer that can never arrive.
 
 ### Isolated parallel writers
 
@@ -316,20 +317,17 @@ Pi has no extension-settings API, so this extension reads its own JSON file at `
 | Field | Default | Clamp | Description |
 | --- | --- | --- | --- |
 | `confirmProjectAgents` | `"always"` | `"always"` \| `"never"` | Whether running a project-local agent (`agentScope: "project"` or `"both"`) asks for confirmation. `"never"` accepts repository-controlled agents unattended. |
-| `workerDeadlineMs` | `900000` (15 minutes) | at most `86400000` (24 hours) | Per-worker wall-clock deadline. A worker that exceeds it fails with a `timeout` reason. |
 | `maxStderrBytes` | `8192` (8 KiB) | at most `1048576` (1 MiB) | Rolling stderr tail retained per worker. |
 | `maxMessageBytes` | `2097152` (2 MiB) | at most `67108864` (64 MiB) | Cap on retained in-memory child messages per worker; tool results are evicted first once the cap is hit, but their usage is still counted. |
 | `maxChainPreviousBytes` | `262144` (256 KiB) | at most `8388608` (8 MiB) | Cap on `{previous}` interpolation in a sequential chain. |
 | `piCommand` | unset | — | Optional explicit path/command for the child `pi` executable. |
 | `roles` | `{}` | — | Maps a role name (as named by a task's `role`) to a `model` and/or `effort` override. Role names are matched exactly and case-sensitively; malformed entries are dropped individually. |
-| `defaultBudget` | `{}` (no budget) | see below | Spend ceiling applied to any workflow that does not name its own. Accepts `maxCostUsd`, `maxTokens`, `maxTurns`, and `maxWallMs`; each is dropped if it is not a finite number greater than zero, and clamped to 1000 USD / 1e9 tokens / 10000 turns / 24 hours. A workflow that breaches its budget is cancelled with a `budget` failure reason naming the limit and the observed value. |
 
 ```json
 {
   "confirmProjectAgents": "never",
-  "workerDeadlineMs": 600000,
   "maxStderrBytes": 16384,
-  "defaultBudget": { "maxCostUsd": 5, "maxTurns": 60 }
+  "roles": { "reviewer": { "model": "provider/model-id", "effort": "high" } }
 }
 ```
 
@@ -339,10 +337,9 @@ Only the fields you want to override need to be present.
 
 | Command | Purpose |
 | --- | --- |
-| `/subagents` | Open the job overlay (active/recent workflows, workers, and usage); falls back to a text listing where there is no TUI |
+| `/subagents` | Open the interactive job overlay, with a text listing fallback outside the TUI. |
 | `/subagent-usage` | Show extension-tracked background token and cost totals |
 | `/subagent-cancel <job-id>` | Cancel an active job and its child process tree |
-| `/subagent-answer <question-id> <text>` | Answer a question a worker is blocking on |
 | `/subagent-steer <job-id> <text>` | Interrupt a running persistent worker with a new instruction |
 
 The main screen shows only a compact status count — active job/worker counts and background usage totals — with no task text, agent names, or job descriptions; `/subagents` shows that detail on demand.
@@ -390,7 +387,7 @@ pi -e ./src/index.ts
 
 The package intentionally ships TypeScript source because Pi loads extensions with Jiti.
 
-See [docs/roadmap.md](docs/roadmap.md) for further phases: resumable interactive delegation, completion batching across sibling jobs, context forks, richer workflows, and persistent agent teams. Quiet-by-default completions (`completion: "notify"`) already remove the risk this phase targeted — several background jobs each triggering their own unsolicited answer; the roadmap covers what comes after.
+See [docs/roadmap.md](docs/roadmap.md) for further phases around context forks, richer workflows, and persistent agent teams. Default `completion: "resume"` now stops the delegating turn and batches worker results into one synthesis wake-up; explicit `notify` remains available for detached work.
 
 ### Smoke testing a checkout
 

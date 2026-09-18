@@ -9,9 +9,6 @@ import { COMPLETION_POLICIES } from "./completion-message.ts";
 import { MAX_RESPONSE_PAGE_BYTES } from "./response-pages.ts";
 import { MAX_RETRIES } from "./retry.ts";
 
-export const DEFAULT_WAIT_TIMEOUT_MS = 120_000;
-export const MAX_WAIT_TIMEOUT_MS = 600_000;
-
 /**
  * Isolation mode for a worker's working directory. "shared" (the default,
  * and the only mode before this field existed) runs the worker directly in
@@ -42,7 +39,7 @@ const Retries = Type.Optional(
 	Type.Integer({
 		minimum: 0,
 		maximum: MAX_RETRIES,
-		description: `Retry this worker up to this many times if it fails for a transient reason (spawn, process exit, provider error). Timeouts, budget breaches, cancellations and configuration errors are never retried. Default: 0, max ${MAX_RETRIES}.`,
+		description: `Retry this worker up to this many times if it fails for a transient reason (spawn, process exit, provider error). Cancellations and configuration errors are never retried. Default: 0, max ${MAX_RETRIES}.`,
 		default: 0,
 	}),
 );
@@ -112,8 +109,8 @@ export const SubagentParams = Type.Object({
 	completion: Type.Optional(
 		StringEnum(COMPLETION_POLICIES, {
 			description:
-				'How a finished background job reports back. "notify" (default) updates the TUI only; collect results with subagent_wait or subagent_result. "nextTurn" attaches a bounded summary to the user\'s next turn. "resume" hands this delegation the final answer: stop after calling the tool, and every resume job from this turn is delivered once, together, when all of them finish.',
-			default: "notify",
+				'How a finished background job reports back. "resume" (default) hands this delegation the final answer: stop immediately after calling the tool; every resume job from this turn is delivered once, together, when all finish. "notify" updates the TUI only and may be waited explicitly. "nextTurn" attaches a bounded summary to the user\'s next turn.',
+			default: "resume",
 		}),
 	),
 	keepAlive: Type.Optional(
@@ -122,17 +119,6 @@ export const SubagentParams = Type.Object({
 				"Keep this job's worker processes alive between prompts so subagent_send can continue the conversation. Stop them with subagent_stop. Default: false.",
 			default: false,
 		}),
-	),
-	budget: Type.Optional(
-		Type.Object(
-			{
-				maxCostUsd: Type.Optional(Type.Number({ description: "Abort the workflow once aggregate cost reaches this many USD" })),
-				maxTokens: Type.Optional(Type.Number({ description: "Abort the workflow once aggregate tokens reach this count" })),
-				maxTurns: Type.Optional(Type.Number({ description: "Abort the workflow once aggregate assistant turns reach this count" })),
-				maxWallMs: Type.Optional(Type.Number({ description: "Abort the workflow once it has run this many milliseconds" })),
-			},
-			{ description: "Spend ceiling for this workflow. Overrides the user's configured default budget." },
-		),
 	),
 	quorum: Type.Optional(
 		Type.Integer({
@@ -176,14 +162,6 @@ export const SubagentWaitParams = Type.Object({
 		StringEnum(["all", "any"] as const, {
 			description: 'Wait for "all" named jobs or return as soon as "any" one finishes. Default: "all".',
 			default: "all",
-		}),
-	),
-	timeoutMs: Type.Optional(
-		Type.Integer({
-			minimum: 1000,
-			maximum: MAX_WAIT_TIMEOUT_MS,
-			description: `Bounded wait in milliseconds. Default: ${DEFAULT_WAIT_TIMEOUT_MS}. A timeout is reported, not an error.`,
-			default: DEFAULT_WAIT_TIMEOUT_MS,
 		}),
 	),
 });

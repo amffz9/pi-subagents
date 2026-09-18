@@ -50,13 +50,11 @@ export interface JobManagerHooks<TResult, TWorkerResult = unknown> {
 export interface WaitForJobsOptions {
 	/** "all" waits for every named job; "any" resolves as soon as one finishes. */
 	mode?: "all" | "any";
-	/** Bounded wait. Resolves with timedOut:true rather than rejecting. */
-	timeoutMs: number;
 	/** Cancels the wait (e.g. the user pressed Esc). Does NOT cancel the jobs. */
 	signal?: AbortSignal;
 	/**
 	 * An outside event that should end the wait early — today, a worker blocking
-	 * on a question for its supervisor. Like a timeout it only ends the *wait*:
+	 * on a question for its supervisor. It only ends the *wait*:
 	 * the jobs keep running, and the caller is expected to act and wait again.
 	 * Kept generic here so the job manager needs no notion of what woke it.
 	 */
@@ -68,7 +66,6 @@ export interface WaitForJobsResult<TResult, TWorkerResult = unknown> {
 	jobs: SubagentJob<TResult, TWorkerResult>[];
 	/** Requested IDs that are unknown or already pruned. */
 	missing: string[];
-	timedOut: boolean;
 	aborted: boolean;
 	/** The wait ended because `wakeWhen` resolved, not because the jobs finished. */
 	woken: boolean;
@@ -224,24 +221,21 @@ export class SubagentJobManager<TResult, TWorkerResult = unknown> {
 			else missing.push(id);
 		}
 
-		const snapshot = (timedOut: boolean, aborted: boolean, woken = false): WaitForJobsResult<TResult, TWorkerResult> => ({
+		const snapshot = (aborted: boolean, woken = false): WaitForJobsResult<TResult, TWorkerResult> => ({
 			jobs: found.map((job) => this.publicJob(job)),
 			missing,
-			timedOut,
 			aborted,
 			woken,
 		});
 
-		if (found.length === 0) return snapshot(false, false);
+		if (found.length === 0) return snapshot(false);
 
 		// No short-circuit on job.status: status is assigned while the run promise
 		// settles, but the completion hooks that record and deliver the result run
 		// afterwards in the same chain. Returning on status alone would let a
 		// caller observe a "finished" job whose result has not been delivered yet.
-		let timedOut = false;
 		let aborted = false;
 		let woken = false;
-		let timer: ReturnType<typeof setTimeout> | undefined;
 		let removeAbortListener: (() => void) | undefined;
 		try {
 			await new Promise<void>((resolve) => {
@@ -271,12 +265,6 @@ export class SubagentJobManager<TResult, TWorkerResult = unknown> {
 					() => {},
 				);
 
-				timer = setTimeout(() => {
-					timedOut = true;
-					finish();
-				}, options.timeoutMs);
-				timer.unref?.();
-
 				if (options.signal) {
 					if (options.signal.aborted) {
 						aborted = true;
@@ -292,11 +280,10 @@ export class SubagentJobManager<TResult, TWorkerResult = unknown> {
 				}
 			});
 		} finally {
-			clearTimeout(timer);
 			removeAbortListener?.();
 		}
 
-		return snapshot(timedOut, aborted, woken);
+		return snapshot(aborted, woken);
 	}
 
 	async cancel(

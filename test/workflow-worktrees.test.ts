@@ -116,12 +116,10 @@ function echoAgent(name = "echo-agent"): AgentConfig {
 function makeSettings(overrides: Partial<SubagentSettings> = {}): SubagentSettings {
 	return {
 		confirmProjectAgents: "always",
-		workerDeadlineMs: 15 * 60 * 1000,
 		maxStderrBytes: 8 * 1024,
 		maxMessageBytes: 2 * 1024 * 1024,
 		maxChainPreviousBytes: 256 * 1024,
 		piCommand: FAKE_PI_PATH,
-		defaultBudget: {},
 		roles: {},
 		...overrides,
 	};
@@ -368,36 +366,6 @@ test("ownership-glob violations are reported but do not block the worker or its 
 	});
 });
 
-test(
-	"a worker that times out after writing a file preserves its worktree instead of losing the work",
-	{ skip: SKIP_REASON },
-	async () => {
-		await withTempDir(async (root) => {
-			const repo = join(root, "repo");
-			initRepo(repo);
-			writeFileSync(join(repo, "a.txt"), "one\n");
-			commitAll(repo, "init");
-
-			const jobId = nextJobId();
-			await withEnv({ FAKE_PI_HANG: "1", FAKE_PI_WRITE_FILE: "partial-work.txt" }, async () => {
-				const result = await runSingle(
-					{ agent: "echo-agent", task: "hang forever", writeMode: "worktree" },
-					repo,
-					{ settings: makeSettings({ workerDeadlineMs: 500 }) },
-					jobId,
-				);
-				assert.equal(result.details.workflowStatus, "failed");
-				const single = firstResult(result);
-				assert.equal(single.failure?.kind, "timeout");
-
-				const worktreePath = worktreePathFor(repo, jobId, 0);
-				assert.equal(existsSync(worktreePath), true, "a failed worker's uncommitted edits must be preserved, not deleted");
-				assert.equal(readFileSync(join(worktreePath, "partial-work.txt"), "utf8"), "worker output\n");
-				assert.match(single.worktreeOutcome ?? "", /preserved/i);
-			});
-		});
-	},
-);
 
 test("a worktree worker that makes no changes is cleaned up automatically", { skip: SKIP_REASON }, async () => {
 	await withTempDir(async (root) => {

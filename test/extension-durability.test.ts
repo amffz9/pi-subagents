@@ -93,7 +93,19 @@ async function startJob(loaded: Loaded, ctx: any, params: Record<string, unknown
 }
 
 function waitFor(loaded: Loaded, jobIds: string[]): Promise<any> {
-	return loaded.tools.get("subagent_wait").execute("call-wait", { jobIds, timeoutMs: 5000 }, undefined);
+	return loaded.tools.get("subagent_wait").execute("call-wait", { jobIds }, undefined);
+}
+
+async function waitForFinished(loaded: Loaded, jobIds: string[], timeoutMs = 5000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const states = await Promise.all(
+			jobIds.map((jobId) => loaded.tools.get("subagent_result").execute("poll", { jobId }, undefined)),
+		);
+		if (states.every((result) => / is (completed|failed|cancelled)\./.test(result.content[0].text))) return;
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	throw new Error(`Timed out waiting for jobs: ${jobIds.join(", ")}`);
 }
 
 function latestSnapshot(loaded: Loaded): SubagentsState | undefined {
@@ -113,7 +125,7 @@ test("a resume barrier delivers one synthesis turn for several jobs", async () =
 		const ctx = context(loaded, { isIdle: () => idle });
 		const first = await startJob(loaded, ctx, { completion: "resume" });
 		const second = await startJob(loaded, ctx, { completion: "resume" });
-		await waitFor(loaded, [first.details.jobId, second.details.jobId]);
+		await waitForFinished(loaded, [first.details.jobId, second.details.jobId]);
 		assert.equal(loaded.sent.length, 0, "nothing may be delivered while the turn is still running");
 
 		idle = true;
@@ -147,7 +159,7 @@ test("a resume result is downgraded, not triggered, once the user has moved on",
 		const started = await startJob(loaded, ctx, { completion: "resume" });
 		// The user asks for something else before the delegation finishes.
 		loaded.handlers.get("input")?.({ source: "interactive", text: "something else" });
-		await waitFor(loaded, [started.details.jobId]);
+		await waitForFinished(loaded, [started.details.jobId]);
 
 		assert.equal(loaded.sent.length, 1);
 		assert.equal(loaded.sent[0].options.deliverAs, "nextTurn");
@@ -161,7 +173,7 @@ test("a resume result waits for a safe moment while the agent is busy", async ()
 		let idle = false;
 		const ctx = context(loaded, { isIdle: () => idle });
 		const started = await startJob(loaded, ctx, { completion: "resume" });
-		await waitFor(loaded, [started.details.jobId]);
+		await waitForFinished(loaded, [started.details.jobId]);
 		assert.equal(loaded.sent.length, 0);
 
 		idle = true;
@@ -179,7 +191,7 @@ test("background jobs are persisted and their processes released when they finis
 	await withTempAgentDir(async () => {
 		const loaded = loadExtension();
 		const ctx = context(loaded);
-		const started = await startJob(loaded, ctx);
+		const started = await startJob(loaded, ctx, { completion: "notify" });
 		await waitFor(loaded, [started.details.jobId]);
 		await loaded.handlers.get("session_shutdown")?.({});
 

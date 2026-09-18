@@ -67,13 +67,6 @@ test("a full ask-then-answer round trip resolves the asker's promise with the su
 	assert.equal(mailbox.listPendingQuestions().length, 0);
 });
 
-test("an ask that is never answered resolves with a timed-out outcome instead of hanging", async () => {
-	const mailbox = new Mailbox();
-	const worker = mailbox.handleFor(address());
-	const result = await worker.ask("anyone there?", { timeoutMs: 10 });
-	assert.equal(result.outcome, "timed-out");
-	assert.equal(mailbox.listPendingQuestions().length, 0);
-});
 
 test("an ask cancelled via AbortSignal resolves with a cancelled outcome instead of rejecting", async () => {
 	const mailbox = new Mailbox();
@@ -195,18 +188,6 @@ test("the supervisor can list all pending questions across workers and drain a w
 	mailbox.close();
 });
 
-test("nothing created by a mailbox keeps the Node.js event loop alive after use", async () => {
-	// If a timer created by ask() were not unref()ed, process exit would hang on
-	// this timeout. We use a real setTimeout with the default (unref'd) behavior
-	// as the outer clock and rely on `node --test` exiting promptly to prove it.
-	const mailbox = new Mailbox();
-	const worker = mailbox.handleFor(address());
-	const askPromise = worker.ask("does this hang the process?", { timeoutMs: 5 });
-	const result = await askPromise;
-	assert.equal(result.outcome, "timed-out");
-	// No explicit close() call needed here: the process must still be able to
-	// exit even though this ask already completed, and even if it had not.
-});
 
 test("a worker cannot redirect its own handle at another worker's queue", () => {
 	const mailbox = new Mailbox();

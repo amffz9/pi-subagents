@@ -33,19 +33,11 @@ import { createTaskInput, createTemporaryPromptFile, type TemporaryPromptFile } 
 import { createWorkerSessionId } from "../worker-session-id.ts";
 import type { OnUpdateCallback, SingleResult, SubagentDetails, WorkerRuntime } from "../workflow-types.ts";
 
-/** A worker idle beyond this long (no in-flight prompt) shuts itself down and releases its lease. */
-export const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
-
 /** How many recent protocol event types to retain for diagnostics on an unexpected child exit. */
 const EVENT_RING_CAPACITY = 20;
 
 /** SIGTERM-to-SIGKILL grace period, matching oneshot.ts's escalation timing. */
 const KILL_GRACE_MS = 5000;
-
-export interface RpcWorkerTransportOptions {
-	/** How long an idle worker waits before it shuts down and releases its lease. Default 5 minutes. */
-	idleTimeoutMs?: number;
-}
 
 interface RpcWorkerInvocationConfig {
 	sessionId: string;
@@ -185,8 +177,6 @@ class RpcWorker {
 	private terminating = false;
 	private readonly queue: RpcJob[] = [];
 	private currentJob: RpcJob | undefined;
-	private idleTimer: ReturnType<typeof setTimeout> | undefined;
-	private deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 	private killTimer: ReturnType<typeof setTimeout> | undefined;
 	private abortFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 	private stderrTail = "";
@@ -200,12 +190,10 @@ class RpcWorker {
 	private readonly eventRing = new EventRing(EVENT_RING_CAPACITY);
 	private stopWaiters: Array<() => void> = [];
 	private readonly key: string;
-	private readonly idleTimeoutMs: number;
 	private readonly onRemove: (key: string) => void;
 
-	constructor(key: string, idleTimeoutMs: number, onRemove: (key: string) => void) {
+	constructor(key: string, onRemove: (key: string) => void) {
 		this.key = key;
-		this.idleTimeoutMs = idleTimeoutMs;
 		this.onRemove = onRemove;
 	}
 
@@ -262,7 +250,6 @@ class RpcWorker {
 		if (this.dead) return;
 		if (!this.proc) {
 			this.dead = true;
-			this.clearIdleTimer();
 			this.onRemove(this.key);
 			return;
 		}
@@ -287,7 +274,6 @@ class RpcWorker {
 			return;
 		}
 		this.currentJob = job;
-		this.clearIdleTimer();
 		void this.beginJob(job);
 	}
 
@@ -304,7 +290,6 @@ class RpcWorker {
 		}
 		job.onStart();
 		this.sendPrompt(job);
-		this.startDeadlineTimer(job);
 	}
 
 	// ------------------------------------------------------------------
@@ -523,7 +508,6 @@ class RpcWorker {
 	}
 
 	private handleAgentSettled(): void {
-		this.clearDeadlineTimer();
 		const job = this.currentJob;
 		if (!job) return;
 		this.currentJob = undefined;
@@ -538,12 +522,10 @@ class RpcWorker {
 			stderr: this.stderrTail,
 		});
 		job.finish(result);
-		this.resetIdleTimer();
 		this.pump();
 	}
 
 	private failCurrentJob(failure: FailureDetails): void {
-		this.clearDeadlineTimer();
 		const job = this.currentJob;
 		if (!job) return;
 		this.currentJob = undefined;
@@ -551,15 +533,12 @@ class RpcWorker {
 		result.exitCode = failure.exitCode ?? 1;
 		result.failure = failure;
 		job.finish(result);
-		this.resetIdleTimer();
 		this.pump();
 	}
 
 	private finalizeDeath(code: number, signal?: NodeJS.Signals): void {
 		if (this.dead) return;
 		this.dead = true;
-		this.clearIdleTimer();
-		this.clearDeadlineTimer();
 		try {
 			this.runtime?.onExit?.();
 		} catch {
@@ -647,7 +626,6 @@ class RpcWorker {
 	private terminateSelf(): void {
 		if (!this.proc || this.exited || this.terminating) return;
 		this.terminating = true;
-		this.clearIdleTimer();
 		terminateProcessTree(this.proc, "SIGTERM");
 		this.killTimer = setTimeout(() => {
 			if (!this.exited && this.proc) terminateProcessTree(this.proc, "SIGKILL");
@@ -675,61 +653,18 @@ class RpcWorker {
 		this.finalizeDeath(code, signal);
 	}
 
-	// ------------------------------------------------------------------
-	// Timers
-	// ------------------------------------------------------------------
-
-	private startDeadlineTimer(job: RpcJob): void {
-		const deadlineMs = job.settings.workerDeadlineMs;
-		if (!deadlineMs || deadlineMs <= 0) return;
-		this.deadlineTimer = setTimeout(() => {
-			if (this.currentJob !== job) return;
-			job.currentResult.failure ??= {
-				kind: "timeout",
-				message: `Subagent exceeded its ${Math.round(deadlineMs / 1000)}s deadline and was terminated.`,
-			};
-			this.terminateSelf();
-		}, deadlineMs);
-		this.deadlineTimer.unref?.();
-	}
-
-	private clearDeadlineTimer(): void {
-		if (this.deadlineTimer) {
-			clearTimeout(this.deadlineTimer);
-			this.deadlineTimer = undefined;
-		}
-	}
-
-	private resetIdleTimer(): void {
-		this.clearIdleTimer();
-		if (this.dead) return;
-		this.idleTimer = setTimeout(() => {
-			void this.stop();
-		}, this.idleTimeoutMs);
-		this.idleTimer.unref?.();
-	}
-
-	private clearIdleTimer(): void {
-		if (this.idleTimer) {
-			clearTimeout(this.idleTimer);
-			this.idleTimer = undefined;
-		}
-	}
 }
 
 /**
  * Persistent-worker implementation of WorkerTransport: one `pi --mode rpc`
  * child per distinct worker identity (derived the same way oneshot.ts
  * derives its --session-id, via createWorkerSessionId), reused across
- * prompts and shut down after `idleTimeoutMs` of inactivity.
+ * prompts until explicitly stopped or the session shuts down.
  */
 export class RpcWorkerTransport implements WorkerTransport {
 	private readonly workers = new Map<string, RpcWorker>();
-	private readonly idleTimeoutMs: number;
 
-	constructor(options: RpcWorkerTransportOptions = {}) {
-		this.idleTimeoutMs = options.idleTimeoutMs && options.idleTimeoutMs > 0 ? options.idleTimeoutMs : DEFAULT_IDLE_TIMEOUT_MS;
-	}
+	constructor() {}
 
 	async run(params: WorkerCallParams): Promise<SingleResult> {
 		const key = createWorkerSessionId({
@@ -763,7 +698,7 @@ export class RpcWorkerTransport implements WorkerTransport {
 	private getOrCreateWorker(key: string): RpcWorker {
 		const existing = this.workers.get(key);
 		if (existing) return existing;
-		const worker = new RpcWorker(key, this.idleTimeoutMs, (deadKey) => {
+		const worker = new RpcWorker(key, (deadKey) => {
 			if (this.workers.get(deadKey) === worker) this.workers.delete(deadKey);
 		});
 		this.workers.set(key, worker);

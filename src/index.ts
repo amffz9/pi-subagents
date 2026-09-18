@@ -36,7 +36,6 @@ import { DistributedPreviewComponent, HeightLimitedComponent } from "./rendering
 import { formatResponsePageForRetrieval, getResponsePage, MAX_RESPONSE_PAGE_BYTES } from "./response-pages.ts";
 import { getFinalOutput, tailOutputLines } from "./results.ts";
 import { truncateModelOutput } from "./output.ts";
-import { parseBudgetSpec } from "./budgets.ts";
 import { loadSettings } from "./settings.ts";
 import { DurableStore, restoreState } from "./store.ts";
 import { CompletionOutbox } from "./outbox.ts";
@@ -54,7 +53,6 @@ import {
 	type CompletionPolicy,
 } from "./completion-message.ts";
 import {
-	DEFAULT_WAIT_TIMEOUT_MS,
 	SubagentParams,
 	SubagentResponseParams,
 	SubagentAnswerParams,
@@ -141,7 +139,6 @@ interface PendingQuestionDetail {
 interface SubagentWaitDetails {
 	jobIds: string[];
 	missing: string[];
-	timedOut: boolean;
 	aborted: boolean;
 	/** Workers blocked asking their supervisor; answer them with subagent_answer. */
 	pendingQuestions?: PendingQuestionDetail[];
@@ -266,16 +263,49 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	 * Ask/answer channels for live workers, keyed by job and worker index.
 	 *
 	 * The extension owns these rather than the transport: a question outlives the
-	 * streaming callback that noticed it, and answering one comes from the UI,
-	 * not from the child's output loop. Polled on a timer because filesystem
-	 * watch semantics differ by platform and a missed question would hang a
-	 * worker until its deadline.
+	 * streaming callback that noticed it, and the main agent answers it in a later
+	 * turn rather than from the child's output loop. Polled on a timer because filesystem
+	 * watch semantics differ by platform and a missed question would leave a
+	 * worker blocked until cancellation.
 	 */
 	const channels = new Map<string, { channel: SupervisorChannel; jobId: string; workerIndex: number }>();
 	const pendingQuestions = new Map<string, { jobId: string; workerIndex: number; question: ChannelQuestion }>();
 	let channelPoll: ReturnType<typeof setInterval> | undefined;
+	// One hidden follow-up is enough to wake an idle supervisor for every
+	// question observed in this poll turn. It is intentionally not a user
+	// message: the agent, not the user, mediates worker questions.
+	let questionFollowUpScheduled = false;
+	/** Questions already handed to the main agent; pendingQuestions remains the answer source of truth. */
+	const announcedQuestions = new Set<string>();
+
+	const scheduleQuestionFollowUp = () => {
+		const unannounced = [...pendingQuestions.entries()].filter(([id]) => !announcedQuestions.has(id));
+		if (questionFollowUpScheduled || shuttingDown || unannounced.length === 0) return;
+		questionFollowUpScheduled = true;
+		queueMicrotask(() => {
+			questionFollowUpScheduled = false;
+			if (shuttingDown) return;
+			const questions = [...pendingQuestions.entries()].filter(([id]) => !announcedQuestions.has(id));
+			if (questions.length === 0) return;
+			const content = questions
+				.map(([id, entry]) => `- ${id} (job ${entry.jobId}, worker ${entry.workerIndex + 1}): ${entry.question.text}`)
+				.join("\n");
+			try {
+				pi.sendMessage({
+					customType: "subagent-supervisor-question",
+					content: `A delegated worker needs your decision. Call subagent_answer once for each still-pending question below. Do not call subagent_wait, do not expose a direct worker-to-user channel, and do not continue the delegated task yourself. If a decision genuinely requires user input, ask the user yourself and relay their answer later. Otherwise answer now, then stop so the worker can continue.\n${content}`,
+					display: false,
+					details: { questionIds: questions.map(([id]) => id) },
+				} as never, { deliverAs: "followUp", triggerTurn: true });
+				for (const [id] of questions) announcedQuestions.add(id);
+			} catch {
+				// A later channel poll or agent_settled event retries unannounced questions.
+			}
+		});
+	};
 
 	const pollChannels = () => {
+		let asked = false;
 		for (const entry of channels.values()) {
 			for (const question of entry.channel.collect()) {
 				pendingQuestions.set(question.id, { jobId: entry.jobId, workerIndex: entry.workerIndex, question });
@@ -285,8 +315,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					questionId: question.id,
 					text: question.text,
 				});
+				asked = true;
 				latestContext?.ui.notify(
-					`Subagent ${entry.jobId} worker ${entry.workerIndex + 1} asks: ${question.text}\nAnswer with /subagent-answer ${question.id} <text>, or let the agent answer it with subagent_answer.`,
+					`Subagent ${entry.jobId} worker ${entry.workerIndex + 1} needs a supervisor decision. Pi has queued it for the agent.`,
 					"warning",
 				);
 				// Wake any wait covering this job, so a supervising agent learns about
@@ -294,6 +325,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				notifyQuestionWaiters(entry.jobId);
 			}
 		}
+		// Retry unannounced questions after a transient send failure as well as
+		// scheduling newly observed ones.
+		if (asked || pendingQuestions.size > 0) scheduleQuestionFollowUp();
 		syncOverlay();
 		if (channels.size === 0 && channelPoll) {
 			clearInterval(channelPoll);
@@ -324,7 +358,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			channels.delete(key);
 		}
 		for (const [id, entry] of [...pendingQuestions]) {
-			if (entry.jobId === jobId) pendingQuestions.delete(id);
+			if (entry.jobId !== jobId) continue;
+			pendingQuestions.delete(id);
+			announcedQuestions.delete(id);
 		}
 	};
 
@@ -332,7 +368,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	 * Waits that should end as soon as one of their jobs blocks on a question.
 	 *
 	 * Without this a supervising agent could only discover a question by timing
-	 * out, and the worker would sit on its deadline in the meantime. The waiter
+	 * out, and the worker would remain blocked in the meantime. The waiter
 	 * only ends the *wait* — the worker keeps running, waiting for its answer.
 	 */
 	const questionWaiters = new Set<{ jobIds: Set<string>; wake: () => void }>();
@@ -410,6 +446,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
 		const [questionId, pending] = candidates[0];
 		pendingQuestions.delete(questionId);
+		announcedQuestions.delete(questionId);
 		const entry = channels.get(`${pending.jobId}:${pending.workerIndex}`);
 		if (!entry?.channel.answer(questionId, input.text)) {
 			return {
@@ -427,7 +464,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		return {
 			answered: true,
 			questionId,
-			message: `Answered ${questionId} (job ${pending.jobId}, worker ${pending.workerIndex + 1}). The worker has resumed; wait for it again to collect its result.`,
+			message: `Answered ${questionId} (job ${pending.jobId}, worker ${pending.workerIndex + 1}). The worker has resumed. Do not wait for a resume job; its completion will be delivered automatically.`,
 		};
 	};
 
@@ -438,7 +475,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		);
 		if (!blocked) return "";
 		const [questionId, entry] = blocked;
-		return ` It is waiting for its supervisor — question ${questionId}: ${entry.question.text} Answer it with subagent_answer to let it continue.`;
+		return ` It is waiting for supervisor mediation — question ${questionId}: ${entry.question.text}.`;
 	};
 
 	/** Pending questions for a set of jobs, rendered for a model that is waiting on them. */
@@ -448,7 +485,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			.filter(([, entry]) => wanted.has(entry.jobId))
 			.map(
 				([id, entry]) =>
-					`Job ${entry.jobId} worker ${entry.workerIndex + 1} is waiting for its supervisor.\nQuestion ${id}: ${entry.question.text}\nAnswer it with subagent_answer (jobId ${entry.jobId}, questionId ${id}), then wait again.`,
+					`Job ${entry.jobId} worker ${entry.workerIndex + 1} is waiting for supervisor mediation.\nQuestion ${id}: ${entry.question.text}\nAn internal follow-up has been queued for the agent to answer it with subagent_answer.`,
 			);
 	};
 
@@ -671,20 +708,6 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					onCancel: (workflowId) => {
 						void jobs.cancel(workflowId).then(syncOverlay);
 					},
-					// The overlay has no text input of its own, so both keys point at
-					// the command that does take one, pre-filled with what the user
-					// would otherwise have to look up.
-					onAnswer: (workflowId) => {
-						const waiting = [...pendingQuestions.entries()].filter(([, entry]) => entry.jobId === workflowId);
-						ctx.ui.notify(
-							waiting.length
-								? waiting
-										.map(([id, entry]) => `/subagent-answer ${id} <text>\n  worker ${entry.workerIndex + 1}: ${entry.question.text}`)
-										.join("\n")
-								: `No worker of ${workflowId} is waiting on an answer.`,
-							"info",
-						);
-					},
 					onSteer: (workflowId) => {
 						ctx.ui.notify(
 							persistent.has(workflowId)
@@ -718,43 +741,6 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.registerCommand("subagent-answer", {
-		description: "Answer a subagent's question: /subagent-answer <question-id> <text>",
-		getArgumentCompletions: (prefix) => {
-			const matches = [...pendingQuestions.entries()].filter(([id]) => id.startsWith(prefix));
-			return matches.length
-				? matches.map(([id, entry]) => ({
-					value: id,
-					label: id,
-					description: `job ${entry.jobId} worker ${entry.workerIndex + 1}: ${entry.question.text}`,
-				}))
-				: null;
-		},
-		handler: async (args, ctx) => {
-			latestContext = ctx;
-			const trimmed = args.trim();
-			const separator = trimmed.indexOf(" ");
-			if (separator < 0) {
-				const waiting = [...pendingQuestions.entries()]
-					.map(([id, entry]) => `  ${id}  (job ${entry.jobId}, worker ${entry.workerIndex + 1}): ${entry.question.text}`)
-					.join("\n");
-				ctx.ui.notify(
-					waiting
-						? `Usage: /subagent-answer <question-id> <text>\n\nWaiting questions:\n${waiting}\n\nThe agent can also answer these itself with the subagent_answer tool.`
-						: "No subagent is waiting on an answer.",
-					"info",
-				);
-				return;
-			}
-			const questionId = trimmed.slice(0, separator);
-			const text = trimmed.slice(separator + 1).trim();
-			const outcome = answerPendingQuestion({ questionId, text });
-			ctx.ui.notify(
-				outcome.answered ? `Answered ${outcome.questionId}.` : outcome.message,
-				outcome.answered ? "info" : "warning",
-			);
-		},
-	});
 
 	pi.registerCommand("subagent-steer", {
 		description: "Steer a running persistent subagent: /subagent-steer <job-id> <text>",
@@ -906,6 +892,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		}
 		coordinator.reconcile(collectDeliveredPacketIds(entries));
 		store.flush();
+
 		updateUi();
 	});
 
@@ -919,6 +906,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	// The only moment a triggered turn is safe.
 	pi.on("agent_settled", () => {
 		coordinator.noteSettled();
+		scheduleQuestionFollowUp();
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -931,6 +919,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		for (const entry of [...channels.values()]) entry.channel.close();
 		channels.clear();
 		pendingQuestions.clear();
+		announcedQuestions.clear();
 		if (channelPoll) {
 			clearInterval(channelPoll);
 			channelPoll = undefined;
@@ -1147,10 +1136,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		name: "subagent_answer",
 		label: "Subagent Answer",
 		description:
-			"Answer a delegated worker that is blocked asking its supervisor a question. subagent_wait returns as soon as a worker asks, so the usual loop is: wait, answer, wait again. The worker resumes with the answer and keeps its context.",
+			"Deliver the agent's decision to a delegated worker blocked on ask_supervisor. Internal supervisor follow-ups invoke this directly; do not make the user answer workers and do not call subagent_wait after answering.",
 		promptSnippet: "Answer a subagent's blocking question",
 		promptGuidelines: [
-			"When subagent_wait reports a worker waiting for its supervisor, answer it with subagent_answer and then wait again; the worker is blocked until you do, and will fail on its deadline if you leave it.",
+			"When an internal supervisor-question follow-up arrives, call subagent_answer for each still-pending question immediately. Never call subagent_wait for a resume delegation, and never ask the user to answer a worker directly.",
 			"Answer from what the delegating request actually established. If the answer genuinely requires the user, ask the user rather than guessing on their behalf.",
 		],
 		parameters: SubagentAnswerParams,
@@ -1196,31 +1185,40 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		name: "subagent_wait",
 		label: "Subagent Wait",
 		description:
-			"Block until background subagent jobs finish, then return their responses. Background jobs never interrupt you on their own, so this is how delegated work is collected. The wait is bounded: a timeout reports progress instead of failing, and the jobs keep running.",
+			"Explicitly block for completion:notify background jobs until they finish. Resume jobs are delivered automatically and are never blocked here. The wait remains abortable and notify jobs keep running.",
 		parameters: SubagentWaitParams,
 		async execute(_toolCallId, params: SubagentWaitInput, signal): Promise<SubagentWaitToolResult> {
 			const requested = params.jobIds?.length ? params.jobIds : jobs.active().map((job) => job.id);
+			// Resume jobs own their completion delivery. Blocking this turn on one
+			// defeats the detached workflow and can deadlock question mediation.
+			const resumeIds = requested.filter((id) => workflowMeta.get(id)?.policy === "resume");
+			const waitable = requested.filter((id) => !resumeIds.includes(id));
+			if (waitable.length === 0 && resumeIds.length > 0) {
+				return {
+					content: [{ type: "text", text: `Not waiting on resume job${resumeIds.length === 1 ? "" : "s"} ${resumeIds.join(", ")}. Resume delivery is automatic; stop now and do not call subagent_wait again. Use subagent_result only after completion if you need a full worker response.` }],
+					details: { jobIds: [], missing: [], aborted: false },
+				};
+			}
 			if (requested.length === 0) {
 				return {
 					content: [{ type: "text", text: "No active subagent jobs to wait for." }],
-					details: { jobIds: [], missing: [], timedOut: false, aborted: false },
+					details: { jobIds: [], missing: [], aborted: false },
 				};
 			}
-			// A worker blocked on a question ends the wait immediately: it cannot make
-			// progress until it is answered, and its deadline is running.
-			const question = waitForQuestion(requested);
+			// A notify worker blocked on a question ends an explicit wait immediately:
+			// it cannot make progress until the separately triggered supervisor turn answers.
+			const question = waitForQuestion(waitable);
 			let outcome: Awaited<ReturnType<typeof jobs.waitFor>>;
 			try {
-				outcome = await jobs.waitFor(requested, {
+				outcome = await jobs.waitFor(waitable, {
 					mode: params.mode ?? "all",
-					timeoutMs: params.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
 					signal,
 					wakeWhen: question.promise,
 				});
 			} finally {
 				question.cancel();
 			}
-			const questions = describePendingQuestions(requested);
+			const questions = describePendingQuestions(waitable);
 			const perJobLimit = Math.max(1024, Math.floor(COMPLETION_OUTPUT_CAP / Math.max(1, outcome.jobs.length)));
 			const sections = outcome.jobs.map((job) => {
 				const header = `Job ${job.id} (${job.mode}) is ${job.status}.`;
@@ -1230,13 +1228,13 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					.join("\n");
 				return `${header}${job.error ? ` Reason: ${job.error}` : ""}\n${workers}`;
 			});
-			const notes: string[] = [...questions];
+			const notes: string[] = [
+				...(resumeIds.length ? [`Skipped active resume job${resumeIds.length === 1 ? "" : "s"} ${resumeIds.join(", ")}; completion is delivered automatically.`] : []),
+				...questions,
+			];
 			if (outcome.woken && questions.length === 0) {
 				// The asking worker stopped between the wake and this line.
 				notes.push("A worker asked a question, but it is no longer waiting for an answer.");
-			}
-			if (outcome.timedOut) {
-				notes.push("The wait timed out; the jobs below are still running. Call subagent_wait again to keep waiting.");
 			}
 			if (outcome.aborted) notes.push("The wait was cancelled; the jobs below are still running.");
 			if (outcome.missing.length) notes.push(`Unknown or expired job IDs: ${outcome.missing.join(", ")}.`);
@@ -1246,10 +1244,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				details: {
 					jobIds: outcome.jobs.map((job) => job.id),
 					missing: outcome.missing,
-					timedOut: outcome.timedOut,
 					aborted: outcome.aborted,
 					pendingQuestions: [...pendingQuestions.entries()]
-						.filter(([, entry]) => requested.includes(entry.jobId))
+						.filter(([, entry]) => waitable.includes(entry.jobId))
 						.map(([id, entry]) => ({
 							questionId: id,
 							jobId: entry.jobId,
@@ -1268,7 +1265,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			const content = text?.type === "text" ? text.text : "(no response)";
 			const details = result.details as SubagentWaitDetails | undefined;
 			if (!expanded) {
-				const state = details?.timedOut ? "timed out" : details?.aborted ? "cancelled" : "finished";
+				const state = details?.aborted ? "cancelled" : "finished";
 				return new Text(theme.fg("muted", `subagent_wait ${state} (${details?.jobIds.length ?? 0} jobs)`), 0, 0);
 			}
 			return new HeightLimitedComponent(new Markdown(content, 0, 0, getMarkdownTheme()), { maxRows: EXPANDED_MAX_ROWS });
@@ -1280,18 +1277,20 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		label: "Subagent",
 		description: [
 			"Delegate tasks to specialized agents with isolated context.",
-			"Runs in the background by default and returns a job ID immediately; set background:false to wait synchronously. Background mode is unavailable in print and JSON sessions.",
+			"Runs in the background by default and returns a job ID immediately. Use background:false only for noninteractive compatibility when background mode is unavailable.",
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
 			"A started background job owns the task it was given: do not also perform that task yourself, and do not answer from your own work while it runs.",
-			"Background results are never pushed at you. Call subagent_wait to block until jobs finish, or subagent_result with the job ID and worker number to read an individual completed response, including while siblings run.",
+			"Background jobs resume the supervisor with their result by default. Set completion:notify only when you explicitly want detached work; then use subagent_wait or subagent_result to inspect it.",
 			"Background write-capable workers can race with main-thread edits; prefer read-only scouts and reviewers.",
 			`Default agent scope is user (${path.join(getAgentDir(), "agents")}); set agentScope to both or project for ${CONFIG_DIR_NAME}/agents.`,
 		].join(" "),
 		promptSnippet: "Delegate isolated tasks to background or synchronous subagents",
 		promptGuidelines: [
-			"After starting a background subagent job, do not duplicate the delegated work or answer the delegated question yourself; the job owns it. Acknowledge that it is running, then collect its result with subagent_wait before answering.",
+			"subagent defaults to completion:resume. After a resume delegation, stop immediately; never call subagent_wait. Its completion packet will resume you. Use subagent_wait only for an explicit completion:notify job.",
+			"Call a resume subagent as the only tool in its assistant tool-call batch, and put parallel workers in one subagent call; Pi can honor terminate:true only when every tool result in the batch terminates.",
+			"Do not set background:false in an interactive session merely because you need a result; use background resume and stop instead.",
 			"Prefer read-only scout and reviewer agents for unattended background subagent work; asynchronous write-capable subagents can race with main-thread edits.",
-			"For parallel jobs, use subagent_result to retrieve a completed worker individually when its bounded excerpt is insufficient or siblings are still running.",
+			"For explicit notify jobs, use subagent_result to retrieve a completed worker individually when its bounded excerpt is insufficient or siblings are still running.",
 			"When one parallel task needs another's answer, give the producer an id and the consumer needs: [that id] plus {outputs.<id>} in its prompt, rather than serializing the whole job into a chain.",
 			"Use quorum when several tasks are attempts at the same answer and the first N good ones are enough; leave it unset when every task is a distinct piece of work.",
 		],
@@ -1373,7 +1372,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 
 			const workers = buildWorkers(params, mode);
 			const background = backgroundPolicy.background;
-			const completionPolicy: CompletionPolicy = params.completion ?? "notify";
+			const completionPolicy: CompletionPolicy = params.completion ?? "resume";
 			// Only single mode can be continued: subagent_send addresses a job, and
 			// a job with several workers has no unambiguous "the worker" to reach.
 			const keepAlive = params.keepAlive === true && mode === "single";
@@ -1445,13 +1444,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 						ctx.sessionManager?.getSessionId?.(),
 						{
 							settings,
-							// An explicit per-call budget overrides the user's default; a
-							// malformed one is dropped field by field rather than rejected.
-							budget: params.budget ? parseBudgetSpec(params.budget) : settings.defaultBudget,
-							// Supplied only when this session can actually ask. Its absence is
-							// what stops a non-interactive session from silently rewriting the
-							// user's working tree with a worker's changes.
-							askChannelFor: (workerIndex) => openChannel(jobId, workerIndex),
+							// A synchronous call cannot return control to the supervisor to
+							// mediate an ask, so never give it a channel. Background jobs use
+							// the hidden follow-up path above instead of user-facing prompts.
+							askChannelFor: background ? (workerIndex) => openChannel(jobId, workerIndex) : undefined,
 							workerTransport: keepAlive ? persistentTransport(jobId) : undefined,
 							confirmWorktreeApply: ctx.hasUI
 								? async (request) => {

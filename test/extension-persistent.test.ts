@@ -239,7 +239,7 @@ test("a steer reaches a worker mid-turn; an idle worker is told to send a follow
 				.get("subagent")
 				.execute(
 					"call-1",
-					{ agent: "helper", task: "long task", background: true, keepAlive: true },
+					{ agent: "helper", task: "long task", background: true, keepAlive: true, completion: "notify" },
 					new AbortController().signal,
 					undefined,
 					ctx,
@@ -263,7 +263,7 @@ test("a steer reaches a worker mid-turn; an idle worker is told to send a follow
 			);
 			assert.ok(reached, "the steer command must reach the child itself, not just the parent's stdin buffer");
 
-			const finished = await loaded.tools.get("subagent_wait").execute("call-wait", { jobIds: [jobId], timeoutMs: 8000 }, undefined);
+			const finished = await loaded.tools.get("subagent_wait").execute("call-wait", { jobIds: [jobId] }, undefined);
 			assert.match(
 				JSON.stringify(finished),
 				/steered: actually, check the parser first/,

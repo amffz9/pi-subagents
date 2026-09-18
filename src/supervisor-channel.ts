@@ -150,10 +150,7 @@ export class SupervisorChannel {
 		}
 	}
 
-	/**
-	 * Remove the directory. Any child still polling stops seeing answers and
-	 * falls through to its own timeout, which is the intended degradation.
-	 */
+	/** Remove the directory during cancellation or shutdown; the child is terminated with its job. */
 	close(): void {
 		this.closed = true;
 		try {

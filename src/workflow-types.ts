@@ -6,7 +6,6 @@
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Message, StopReason, Usage } from "@earendil-works/pi-ai";
 import type { AgentEffort, AgentScope } from "./agents.ts";
-import type { BudgetSpec } from "./budgets.ts";
 import type { FailureDetails } from "./failures.ts";
 import type { SubagentJobMode } from "./jobs.ts";
 import { aggregateUsage as aggregatePiUsage, getFinalOutput } from "./results.ts";
@@ -81,12 +80,6 @@ export interface WorkerRuntime {
 	onSpawn?: (pid: number, sessionMarker: string) => void;
 	onExit?: () => void;
 	/**
-	 * Report this worker's cumulative usage as it streams. Returns a breach
-	 * message when the workflow's budget is spent, which the transport treats
-	 * exactly like a deadline: stamp the failure, then terminate.
-	 */
-	onUsage?: (usage: Usage, turns: number) => string | undefined;
-	/**
 	 * Directory of this worker's ask/answer channel, when it was given one. The
 	 * transport exports it to the child and allowlists the ask tool; the channel
 	 * itself is owned and polled by the extension, not by the transport.
@@ -113,8 +106,6 @@ export interface WorkflowRuntime {
 	settings: SubagentSettings;
 	onWorkerSpawn?: (workerIndex: number, pid: number, sessionMarker: string) => void;
 	onWorkerExit?: (workerIndex: number) => void;
-	/** Spend ceiling for this workflow. Absent means the user configured none. */
-	budget?: BudgetSpec;
 	/** Ask the user to accept a worker's isolated changes. Absent means no UI: never auto-apply. */
 	confirmWorktreeApply?: (request: WorktreeApplyRequest) => Promise<boolean>;
 	/** Open an ask/answer channel for a worker, returning its directory. Absent means no channel. */

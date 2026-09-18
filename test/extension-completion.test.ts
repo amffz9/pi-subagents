@@ -74,7 +74,7 @@ async function startBackgroundJob(
 	loaded: LoadedExtension,
 	ctx: any,
 	params: Record<string, unknown> = {},
-): Promise<{ jobId: string; text: string }> {
+): Promise<{ jobId: string; text: string; terminate?: boolean }> {
 	const result = await loaded.tools.get("subagent").execute(
 		"call-start",
 		{ agent: "missing-agent", task: "delegated work", ...params },
@@ -82,21 +82,20 @@ async function startBackgroundJob(
 		undefined,
 		ctx,
 	);
-	return { jobId: result.details.jobId as string, text: result.content[0].text as string };
+	return { jobId: result.details.jobId as string, text: result.content[0].text as string, terminate: result.terminate };
 }
 
 function waitForJobs(loaded: LoadedExtension, jobIds: string[]): Promise<any> {
-	return loaded.tools.get("subagent_wait").execute("call-wait", { jobIds, timeoutMs: 5000 }, undefined);
+	return loaded.tools.get("subagent_wait").execute("call-wait", { jobIds }, undefined);
 }
 
-test("a finished background job triggers no turn under the default notify policy", async () => {
+test("an explicit notify background job triggers no model turn", async () => {
 	await withTempAgentDir(async () => {
 		const loaded = loadExtension();
-		const { jobId } = await startBackgroundJob(loaded, context(loaded));
+		const { jobId } = await startBackgroundJob(loaded, context(loaded), { completion: "notify" });
 		const waited = await waitForJobs(loaded, [jobId]);
 
-		assert.equal(waited.details.timedOut, false);
-		// The regression: a completion must not reach the model on its own.
+				// The regression: a completion must not reach the model on its own.
 		assert.deepEqual(loaded.sent, []);
 		assert.ok(loaded.notices.some((notice) => notice.includes(jobId)));
 	});
@@ -107,7 +106,9 @@ test("several background jobs finishing cannot each provoke a separate answer", 
 		const loaded = loadExtension();
 		const ctx = context(loaded);
 		const jobIds: string[] = [];
-		for (let index = 0; index < 3; index++) jobIds.push((await startBackgroundJob(loaded, ctx)).jobId);
+		for (let index = 0; index < 3; index++) {
+			jobIds.push((await startBackgroundJob(loaded, ctx, { completion: "notify" })).jobId);
+		}
 		await waitForJobs(loaded, jobIds);
 
 		assert.equal(jobIds.length, 3);
@@ -155,12 +156,13 @@ test("completion details carry bounded summaries instead of child transcripts", 
 test("the background acknowledgement assigns ownership instead of inviting the agent to continue", async () => {
 	await withTempAgentDir(async () => {
 		const loaded = loadExtension();
-		const { text } = await startBackgroundJob(loaded, context(loaded));
+		const { text, terminate } = await startBackgroundJob(loaded, context(loaded));
 
+		assert.equal(terminate, true);
 		assert.doesNotMatch(text, /main agent can continue/i);
-		assert.match(text, /owns the delegated task/i);
-		assert.match(text, /do not perform it yourself/i);
-		assert.match(text, /subagent_wait/);
+		assert.match(text, /owns the final answer/i);
+		assert.match(text, /do not perform the task yourself/i);
+		assert.match(text, /stop/i);
 	});
 });
 
@@ -174,8 +176,7 @@ test("waiting reports unknown job IDs and an empty queue without failing", async
 
 		const idle = await loaded.tools.get("subagent_wait").execute("call-idle", {}, undefined);
 		assert.match(idle.content[0].text, /No active subagent jobs/);
-		assert.equal(idle.details.timedOut, false);
-	});
+			});
 });
 
 /** Create a project checkout whose repository-controlled agents discovery will find. */

@@ -263,7 +263,6 @@ export async function runSingleAgent(
 			let killTimer: ReturnType<typeof setTimeout> | undefined;
 			let abortFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 			let groupPollTimer: ReturnType<typeof setTimeout> | undefined;
-			let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 			let windowsTreeTerminationFailed = false;
 
 			const finish = (code: number, exitSignal?: NodeJS.Signals) => {
@@ -272,7 +271,6 @@ export async function runSingleAgent(
 				if (killTimer) clearTimeout(killTimer);
 				if (abortFallbackTimer) clearTimeout(abortFallbackTimer);
 				if (groupPollTimer) clearTimeout(groupPollTimer);
-				if (deadlineTimer) clearTimeout(deadlineTimer);
 				signal.removeEventListener("abort", abortProcess);
 				try {
 					runtime.onExit?.();
@@ -337,7 +335,6 @@ export async function runSingleAgent(
 						if (message.errorMessage) currentResult.errorMessage = message.errorMessage;
 					}
 					emitUpdate();
-					reportUsage();
 				} else if (event.type === "tool_result_end" && event.message) {
 					const message = event.message as Message;
 					retainMessage(message);
@@ -345,28 +342,9 @@ export async function runSingleAgent(
 						currentResult.usage = aggregatePiUsage([currentResult.usage, message.usage]);
 					}
 					emitUpdate();
-					reportUsage();
 				}
 			};
 
-				/**
-				 * A budget breach is handled exactly like the wall-clock deadline: the
-				 * worker records why it is dying before anything kills it, so the result
-				 * carries a concrete reason instead of a bare cancellation.
-				 */
-				const reportUsage = () => {
-					if (settled) return;
-					let breachMessage: string | undefined;
-					try {
-						breachMessage = runtime.onUsage?.(currentResult.usage, currentResult.turns);
-					} catch {
-						// Budget accounting must never change a worker's outcome.
-						return;
-					}
-					if (!breachMessage) return;
-					currentResult.failure ??= { kind: "budget", message: breachMessage };
-					escalateTermination();
-				};
 
 				const processMetadataLine = (line: string) => {
 					try {
@@ -432,17 +410,6 @@ export async function runSingleAgent(
 					// A child that exits before reading its prompt reports through close/error.
 				});
 				proc.stdin?.end(createTaskInput(task));
-				if (settings.workerDeadlineMs > 0) {
-					deadlineTimer = setTimeout(() => {
-						if (settled) return;
-						currentResult.failure ??= {
-							kind: "timeout",
-							message: `Subagent exceeded its ${Math.round(settings.workerDeadlineMs / 1000)}s deadline and was terminated.`,
-						};
-						escalateTermination();
-					}, settings.workerDeadlineMs);
-					deadlineTimer.unref?.();
-				}
 				signal.addEventListener("abort", abortProcess, { once: true });
 				if (signal.aborted) abortProcess();
 			});
@@ -456,8 +423,7 @@ export async function runSingleAgent(
 		currentResult.usage = aggregatePiUsage([collected.usage, evictedUsage]);
 		currentResult.turns = collected.turns;
 		if (signal.aborted) {
-			// A reason already recorded (a breached budget, a spawn error) is more
-			// useful than "cancelled" — the abort is how it died, not why.
+			// A spawn error is more useful than "cancelled" — the abort is how it died, not why.
 			currentResult.failure ??= {
 				kind: "cancelled",
 				message: "Subagent was cancelled",

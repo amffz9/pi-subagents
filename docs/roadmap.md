@@ -1,6 +1,6 @@
 # Workflow and Agent-Team Roadmap
 
-This document records design proposals rather than committed compatibility guarantees. The current extension continues to support detached background jobs and explicit synchronous execution until a migration is implemented and released.
+This document records design proposals rather than committed compatibility guarantees. The detached completion migration is implemented: background delegation defaults to resume, while explicit synchronous execution remains a constrained compatibility path. The proposed SQLite-backed agent registry, cross-process message queue, progress model, transcript inspection, and cooperative pause/resume design is detailed in [sqlite-agent-registry-plan.md](sqlite-agent-registry-plan.md).
 
 ## Design goals
 
@@ -40,9 +40,9 @@ A background tool call returns immediately, so the main agent may provide a fina
 
 Every workflow should have an explicit completion policy:
 
-- `notify`: update the TUI/inbox without starting an LLM turn. Results become available through status and retrieval tools. This should be the safe default for ad hoc jobs.
+- `resume`: the default. It owns the final answer, stops the delegating turn immediately, and emits one barriered synthesis packet.
 - `nextTurn`: place a bounded completion summary in context for the next user-initiated turn, using Pi's `deliverAs: "nextTurn"`; do not trigger a turn.
-- `resume`: trigger exactly one synthesis turn after a workflow barrier is satisfied. This is opt-in when the user expects a final answer based on delegated work.
+- `notify`: update the TUI/inbox without starting an LLM turn. This is explicit detached work and may be waited with `subagent_wait`.
 
 A `resume` workflow should:
 
@@ -53,7 +53,7 @@ A `resume` workflow should:
 5. Deliver one bounded synthesis packet containing result handles, failures, and provenance.
 6. Mark the packet consumed so reloads or duplicate callbacks cannot trigger another synthesis.
 
-The main agent is the default answer owner. Workers provide artifacts and recommendations; they do not independently wake the main agent. A workflow may instead designate a final `synthesizer` worker, in which case its single result is delivered to the main thread under the same policy.
+The main agent is the default answer owner. Worker `ask_supervisor` questions are batched into hidden follow-ups for the main agent, which responds with `subagent_answer` without a main-thread wait; users are never asked to relay worker questions. Questions have no default timeout and remain blocked until answered or cancelled. Synchronous calls have no ask channel because they cannot safely yield to this mediation.
 
 ### User activity and races
 
@@ -84,7 +84,6 @@ Ordinary messages should be queued as RPC follow-ups. Steering should be reserve
 - Conditional steps based on success, failure, or structured result fields.
 - Fan-out/fan-in and an explicit reducer or synthesizer stage.
 - Retries with backoff and retryable failure classifications.
-- Per-step and workflow deadlines.
 - Required versus optional workers and partial-success policies.
 
 ### Structured results and provenance
@@ -111,13 +110,11 @@ Ordinary messages should be queued as RPC follow-ups. Steering should be reserve
 - File ownership or path-level write scopes for concurrent workers.
 - Preserve trust checks for project-controlled agent definitions and validate them again when creating persistent workers.
 
-### Budgets and scheduling
-
-- Workflow and per-worker token, cost, turn, and wall-clock budgets.
+### Scheduling
 - Priority queues and global/provider-specific concurrency limits.
 - Fail-fast, best-effort, and quorum completion strategies.
 - Dynamic spawning with depth and total-worker limits to prevent recursive explosions.
-- Model routing based on role, complexity, latency, or remaining budget.
+- Model routing based on role, complexity, or latency.
 
 ### Durability and observability
 
@@ -139,7 +136,7 @@ Ordinary messages should be queued as RPC follow-ups. Steering should be reserve
    - Keep sequential waits internal to detached workflows.
    - Add explicit workflow waiting/retrieval primitives where needed.
 3. **Workflow model**
-   - Add named steps, dependencies, reducers, structured outputs, policies, and budgets.
+   - Add named steps, dependencies, reducers, structured outputs, policies.
    - Add steering, retries, approval gates, and richer status UI.
 4. **Context snapshots**
    - Add `isolated`, then bounded `summary`, then opt-in `fork` after privacy and cost behavior are tested.

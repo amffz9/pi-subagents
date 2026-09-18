@@ -20,8 +20,6 @@ const EXPECTED_RETRYABILITY: Record<FailureKind, boolean> = {
 	"unknown-agent": false,
 	config: false,
 	cancelled: false,
-	budget: false,
-	timeout: false,
 	dependency: false,
 };
 

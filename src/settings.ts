@@ -10,18 +10,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { parseBudgetSpec, type BudgetSpec } from "./budgets.ts";
 import { parseRoleRoutes, type RoleRoutes } from "./roles.ts";
 
 const SETTINGS_FILE_NAME = "pi-subagents.json";
 
-const ONE_HOUR_MS = 60 * 60 * 1000;
 const KIB = 1024;
 const MIB = 1024 * 1024;
-
-/** Bounds for `workerDeadlineMs`: default 15 minutes, clamped to at most 24 hours. */
-const DEFAULT_WORKER_DEADLINE_MS = 15 * 60 * 1000;
-const MAX_WORKER_DEADLINE_MS = 24 * ONE_HOUR_MS;
 
 /** Bounds for `maxStderrBytes`: default 8 KiB, clamped to at most 1 MiB. */
 const DEFAULT_MAX_STDERR_BYTES = 8 * KIB;
@@ -38,8 +32,6 @@ const MAX_MAX_CHAIN_PREVIOUS_BYTES = 8 * MIB;
 export interface SubagentSettings {
 	/** "always" (default) prompts before running project-local agents; "never" skips the prompt. */
 	confirmProjectAgents: "always" | "never";
-	/** Per-worker wall-clock deadline. Default 15 minutes. */
-	workerDeadlineMs: number;
 	/** Rolling stderr tail retained per worker. Default 8 KiB. */
 	maxStderrBytes: number;
 	/** Cap on retained in-memory child messages per worker. Default 2 MiB. */
@@ -48,23 +40,15 @@ export interface SubagentSettings {
 	maxChainPreviousBytes: number;
 	/** Optional explicit path/command for the child `pi` executable. */
 	piCommand?: string;
-	/**
-	 * Spend ceiling applied to every workflow that does not name its own. Empty
-	 * by default: an unasked-for cap would silently kill long delegations, so the
-	 * user opts in.
-	 */
-	defaultBudget: BudgetSpec;
 	/** Per-role model/effort overrides: only the user's own file may steer a role onto a model. Empty by default. */
 	roles: RoleRoutes;
 }
 
 export const DEFAULT_SETTINGS: SubagentSettings = {
 	confirmProjectAgents: "always",
-	workerDeadlineMs: DEFAULT_WORKER_DEADLINE_MS,
 	maxStderrBytes: DEFAULT_MAX_STDERR_BYTES,
 	maxMessageBytes: DEFAULT_MAX_MESSAGE_BYTES,
 	maxChainPreviousBytes: DEFAULT_MAX_CHAIN_PREVIOUS_BYTES,
-	defaultBudget: {},
 	roles: {},
 };
 
@@ -101,11 +85,6 @@ function parseSettings(raw: unknown): SubagentSettings {
 
 	const settings: SubagentSettings = {
 		confirmProjectAgents: readConfirmProjectAgents(raw.confirmProjectAgents),
-		workerDeadlineMs: readBoundedPositiveInt(
-			raw.workerDeadlineMs,
-			DEFAULT_SETTINGS.workerDeadlineMs,
-			MAX_WORKER_DEADLINE_MS,
-		),
 		maxStderrBytes: readBoundedPositiveInt(raw.maxStderrBytes, DEFAULT_SETTINGS.maxStderrBytes, MAX_MAX_STDERR_BYTES),
 		maxMessageBytes: readBoundedPositiveInt(
 			raw.maxMessageBytes,
@@ -117,7 +96,6 @@ function parseSettings(raw: unknown): SubagentSettings {
 			DEFAULT_SETTINGS.maxChainPreviousBytes,
 			MAX_MAX_CHAIN_PREVIOUS_BYTES,
 		),
-		defaultBudget: parseBudgetSpec(raw.defaultBudget),
 		roles: parseRoleRoutes(raw.roles),
 	};
 
@@ -127,9 +105,9 @@ function parseSettings(raw: unknown): SubagentSettings {
 	return settings;
 }
 
-/** A fresh copy: the nested budget and role routes must never be shared with (and mutated through) a caller. */
+/** A fresh copy: role routes must never be shared with (and mutated through) a caller. */
 function defaultSettings(): SubagentSettings {
-	return { ...DEFAULT_SETTINGS, defaultBudget: { ...DEFAULT_SETTINGS.defaultBudget }, roles: { ...DEFAULT_SETTINGS.roles } };
+	return { ...DEFAULT_SETTINGS, roles: { ...DEFAULT_SETTINGS.roles } };
 }
 
 /** Read user settings, falling back to defaults for anything missing or malformed. Never throws. */

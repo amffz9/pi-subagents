@@ -9,9 +9,8 @@
  * own. That split is what makes this file testable without a terminal: every test below drives
  * the pure functions directly, never `Component.render`/`handleInput` through a real TUI.
  *
- * The overlay never performs the actions a user requests (cancel a workflow, answer a pending
- * question, steer a worker) — it only reports the request, via the `onCancel`/`onAnswer`/
- * `onSteer` callbacks supplied by the caller, against the currently selected workflow. What
+ * The overlay never performs the actions a user requests (cancel a workflow or steer a worker)
+ * — it only reports the request via `onCancel`/`onSteer` callbacks supplied by the caller, against the currently selected workflow. What
  * happens next (a confirmation prompt, an actual RPC to cancel a job, ...) is the caller's
  * business, not this file's.
  */
@@ -98,8 +97,8 @@ export function renderWorkflowDetailLines(detail: WorkflowDetail | undefined, wo
 
 	for (const worker of detail.workers) {
 		// "waiting for supervisor" is derived, not a lifecycle status: the child is
-		// still running and still owns its deadline, so nothing downstream — the
-		// scheduler, budgets, retries, durability — should see a different state.
+		// still running, so nothing downstream — the scheduler, retries, or
+		// durability layer — should see a different state.
 		const waiting = worker.pendingQuestions.length ? " — waiting for supervisor" : "";
 		lines.push(`Worker ${worker.workerId} — ${worker.status}${waiting}`);
 		if (worker.attempts.length) {
@@ -108,10 +107,7 @@ export function renderWorkflowDetailLines(detail: WorkflowDetail | undefined, wo
 		}
 		lines.push(`  Usage: ${formatUsage(worker.usage)}`);
 		if (worker.pendingQuestions.length) {
-			lines.push("  Pending questions:");
-			// The id is what both /subagent-answer and subagent_answer take, so it
-			// belongs on screen next to the question itself.
-			for (const q of worker.pendingQuestions) lines.push(`    - [${q.questionId}] ${q.text}`);
+			lines.push(`  ${worker.pendingQuestions.length} question${worker.pendingQuestions.length === 1 ? "" : "s"} queued privately for the main agent`);
 		}
 		if (worker.lastOutputPreview.length) {
 			lines.push("  Last output:");
@@ -147,11 +143,10 @@ export const OVERLAY_INITIAL_STATE: OverlayState = { view: "list", selectedIndex
 
 export interface OverlayCallbacks {
 	readonly onCancel: (workflowId: string) => void;
-	readonly onAnswer: (workflowId: string) => void;
 	readonly onSteer: (workflowId: string) => void;
 }
 
-export type OverlayKeyAction = "move-up" | "move-down" | "open" | "back" | "cancel" | "answer" | "steer" | "none";
+export type OverlayKeyAction = "move-up" | "move-down" | "open" | "back" | "cancel" | "steer" | "none";
 
 /** Maps a raw keypress to a semantic action. `j`/`k` and the arrow keys are equivalent. */
 export function classifyOverlayKey(data: string): OverlayKeyAction {
@@ -160,7 +155,6 @@ export function classifyOverlayKey(data: string): OverlayKeyAction {
 	if (matchesKey(data, "enter") || matchesKey(data, "return")) return "open";
 	if (matchesKey(data, "escape")) return "back";
 	if (matchesKey(data, "c")) return "cancel";
-	if (matchesKey(data, "a")) return "answer";
 	if (matchesKey(data, "s")) return "steer";
 	return "none";
 }
@@ -211,9 +205,6 @@ export function reduceOverlayKey(
 		case "cancel":
 			if (selected) callbacks.onCancel(selected.workflowId);
 			return { state: clamped, close: false };
-		case "answer":
-			if (selected) callbacks.onAnswer(selected.workflowId);
-			return { state: clamped, close: false };
 		case "steer":
 			if (selected) callbacks.onSteer(selected.workflowId);
 			return { state: clamped, close: false };
@@ -231,8 +222,8 @@ export function reduceOverlayKey(
 
 function footerLine(view: OverlayView): string {
 	return view === "list"
-		? "j/k move · enter open · c cancel · a answer · s steer · esc close"
-		: "esc back · c cancel · a answer · s steer";
+		? "j/k move · enter open · c cancel · s steer · esc close"
+		: "esc back · c cancel · s steer";
 }
 
 /** Wraps a fixed array of lines as a Component, truncating each line to the render width. */
@@ -383,8 +374,8 @@ export interface CreateSubagentsOverlayOptions extends SubagentsOverlayOptions {
 
 /**
  * Builds the factory to pass to `ctx.ui.custom(factory, { overlay: true })`. The returned
- * component performs no actions itself; `onCancel`/`onAnswer`/`onSteer` report the user's
- * request against the selected workflow, and it is the caller's job to act on them.
+ * component performs no actions itself; `onCancel`/`onSteer` report the user's request against
+ * the selected workflow, and it is the caller's job to act on them.
  */
 export function createSubagentsOverlay(
 	projection: DashboardProjection,

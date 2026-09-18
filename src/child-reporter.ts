@@ -3,9 +3,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { ASK_TOOL_NAME, CHANNEL_ENV_VAR, readAnswer, writeQuestion } from "./supervisor-channel.ts";
 
-/** How often the child looks for an answer, and how long it waits before giving up. */
+/** How often the child looks for an answer. Questions wait until answered or cancelled. */
 const POLL_INTERVAL_MS = 200;
-const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
 
 let nextQuestion = 0;
 
@@ -45,19 +44,12 @@ export default function childReporter(pi: ExtensionAPI): void {
 			"Ask the supervising agent a question and wait for its answer. Use when the delegated task is ambiguous and guessing would waste the work.",
 		promptSnippet: "Ask the supervising agent a blocking question",
 		promptGuidelines: [
-			`Use ${ASK_TOOL_NAME} only when the task is genuinely ambiguous and a wrong guess would waste the work; it blocks until a human or the supervising agent replies.`,
+			`Use ${ASK_TOOL_NAME} only when the task is genuinely ambiguous and a wrong guess would waste the work; it blocks until the supervising agent replies.`,
 		],
 		parameters: Type.Object({
 			question: Type.String({ description: "The question to ask the supervising agent" }),
-			timeoutMs: Type.Optional(
-				Type.Integer({
-					minimum: 1000,
-					maximum: DEFAULT_ASK_TIMEOUT_MS,
-					description: "How long to wait for an answer before giving up",
-				}),
-			),
 		}),
-		async execute(_toolCallId, params: { question: string; timeoutMs?: number }, signal) {
+		async execute(_toolCallId, params: { question: string }, signal) {
 			const id = `${process.pid.toString(36)}-${(++nextQuestion).toString(36)}`;
 			if (!writeQuestion(channelDir, id, params.question)) {
 				return {
@@ -66,8 +58,7 @@ export default function childReporter(pi: ExtensionAPI): void {
 					isError: true,
 				};
 			}
-			const deadline = Date.now() + (params.timeoutMs ?? DEFAULT_ASK_TIMEOUT_MS);
-			while (Date.now() < deadline) {
+			while (true) {
 				if (signal?.aborted) {
 					return {
 						content: [{ type: "text", text: "The question was cancelled." }],
@@ -84,16 +75,6 @@ export default function childReporter(pi: ExtensionAPI): void {
 				// out from under a question that is about to be answered.
 				await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
 			}
-			return {
-				content: [
-					{
-						type: "text",
-						text: "The supervising agent did not answer in time; proceed using your own judgement and say what you assumed.",
-					},
-				],
-				details: { questionId: id, outcome: "timed-out" },
-				isError: true,
-			};
 		},
 	});
 }

@@ -3,9 +3,7 @@
  * running single/parallel/chain workflows over the worker transport.
  */
 
-import type { Usage } from "@earendil-works/pi-ai";
 import type { AgentConfig, AgentDiagnostic, AgentScope } from "./agents.ts";
-import { BudgetTracker } from "./budgets.ts";
 import type { FailureDetails, FailureKind } from "./failures.ts";
 import { applyRoleRouting } from "./roles.ts";
 import { backoffDelayMs, clampRetries, isRetryableFailure, sleepUnlessAborted } from "./retry.ts";
@@ -98,7 +96,7 @@ function earlyFailure(
 }
 
 /**
- * A worker died (failed, was cancelled, or breached its budget) after its
+ * A worker died (failed or was cancelled) after its
  * worktree was created. Never leak the worktree, but never throw away real
  * work either: if the worker left uncommitted changes behind, preserve the
  * worktree for manual recovery and say so; otherwise there is nothing worth
@@ -180,7 +178,7 @@ async function applyWorktreeChanges(
  * Run one worker, retrying while its failure still looks transient.
  *
  * The attempt callback is expected to resolve with a failed result rather than
- * throw; a throw means the worker was cancelled or its budget was spent, and
+ * throw; a throw means the worker was cancelled, and
  * neither is worth repeating, so it propagates untouched. The backoff is
  * abortable for the same reason: sleeping through a cancellation and then
  * spawning another child would spend money on a job the caller already stopped.
@@ -369,7 +367,7 @@ async function runWorkerWithWriteMode(ctx: WorktreeWorkflowContext, input: RunWo
 	}
 
 	// `runSingleAgent` invokes onCancelledResult synchronously, right before it throws,
-	// for both an outer abort (cancellation) and a budget breach it terminated itself
+	// for an outer abort (cancellation)
 	// for. Deciding the worktree's fate inside that callback guarantees cleanup runs
 	// even though the caller only ever sees the thrown Error, never this result.
 	let handledByCancellation = false;
@@ -477,27 +475,13 @@ export async function runWorkflow(
 	const routedAgents = (role: string | undefined): AgentConfig[] =>
 		role ? agents.map((agent) => applyRoleRouting(agent, role, settings.roles)) : agents;
 
-	// A budget is a property of the workflow, not of one worker: the worker that
-	// trips it stamps its own failure and dies, and this controller stops its
-	// siblings so a breached workflow cannot keep spending in parallel.
-	const tracker = new BudgetTracker(runtime.budget ?? {});
-	const budgetController = new AbortController();
-	const stopForBudget = () => budgetController.abort();
-	if (signal.aborted) budgetController.abort();
-	else signal.addEventListener("abort", stopForBudget, { once: true });
-	const workSignal = budgetController.signal;
-	const noteUsage = (index: number, usage: Usage, turns: number): string | undefined => {
-		const breach = tracker.record(`w${index}`, usage, turns);
-		if (breach) budgetController.abort();
-		return breach?.message;
-	};
+	const workSignal = signal;
 
 	const invokeWorker = makeWorkerInvoker(runtime.workerTransport);
 	const workerRuntime = (index: number): WorkerRuntime => ({
 		settings,
 		onSpawn: (pid, sessionMarker) => runtime.onWorkerSpawn?.(index, pid, sessionMarker),
 		onExit: () => runtime.onWorkerExit?.(index),
-		onUsage: (usage, turns) => noteUsage(index, usage, turns),
 		askChannelDir: runtime.askChannelFor?.(index),
 	});
 	// Shared across every worker in this workflow so a clean-baseline check and
@@ -509,11 +493,7 @@ export async function runWorkflow(
 		resolveBaseline: makeBaselineResolver(defaultCwd),
 		serializeApply: makeApplySerializer(),
 	};
-	/** A breached budget is the real reason a worker died; it outranks the generic cancellation. */
-	const budgetError = (): Error | undefined => {
-		const breach = tracker.check();
-		return breach ? new Error(breach.message) : undefined;
-	};
+
 	const makeDetails = (results: SingleResult[]): SubagentDetails => {
 		const failed = results.find(isFailedResult);
 		const running = results.some((result) => result.exitCode === -1);
@@ -549,7 +529,7 @@ export async function runWorkflow(
 		const results: SingleResult[] = [];
 		let previousOutput = "";
 		for (let index = 0; index < params.chain!.length; index++) {
-			if (workSignal.aborted) throw budgetError() ?? new Error("Subagent job was cancelled");
+			if (workSignal.aborted) throw new Error("Subagent job was cancelled");
 			const step = params.chain![index];
 			// A previous step's full response can be arbitrarily large; cap it
 			// before interpolation so one chain cannot build an unbounded prompt.
@@ -587,7 +567,7 @@ export async function runWorkflow(
 				);
 			} catch (error) {
 				setWorkerStatus(index, signal.aborted ? "cancelled" : "failed");
-				throw budgetError() ?? error;
+				throw error;
 			}
 			resolveModelEffort(result);
 			results.push(result);
@@ -664,8 +644,7 @@ export async function runWorkflow(
 		const scheduler = new DagScheduler(tasks);
 		/** Named outputs, capped as they are recorded so a dependent task cannot build an unbounded prompt. */
 		const outputs = new Map<string, string>();
-		// Reaching the quorum stops the siblings, but must not look like a budget
-		// breach or a user cancellation to anything downstream, so it gets its own
+		// Reaching the quorum stops the siblings, but must not look like a user cancellation to anything downstream, so it gets its own
 		// controller layered on top of the workflow signal.
 		const quorumController = new AbortController();
 		const taskSignal = AbortSignal.any([workSignal, quorumController.signal]);
@@ -769,7 +748,7 @@ export async function runWorkflow(
 					return;
 				}
 				setWorkerStatus(index, signal.aborted ? "cancelled" : "failed");
-				throw budgetError() ?? error;
+				throw error;
 			}
 		};
 
@@ -820,7 +799,7 @@ export async function runWorkflow(
 			allResults[index] = result;
 			setWorkerStatus(index, "cancelled", result);
 		}
-		if (errors.length) throw budgetError() ?? errors[0];
+		if (errors.length) throw errors[0];
 
 		const details = makeDetails(allResults);
 		return {
@@ -858,7 +837,7 @@ export async function runWorkflow(
 		);
 	} catch (error) {
 		setWorkerStatus(0, signal.aborted ? "cancelled" : "failed");
-		throw budgetError() ?? error;
+		throw error;
 	}
 	resolveModelEffort(result);
 	setWorkerStatus(0, isFailedResult(result) ? "failed" : "completed", result);

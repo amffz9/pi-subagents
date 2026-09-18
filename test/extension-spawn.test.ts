@@ -8,8 +8,6 @@
  *
  *   1. Children are launched with the four `--no-*` isolation flags.
  *   2. The task travels on the child's stdin, never argv.
- *   3. A per-worker wall-clock deadline terminates a hung child with a
- *      "timeout" failure kind.
  *
  * The fake script is a POSIX shebang executable spawned with shell:false, so
  * this whole file is skipped on Windows.
@@ -202,25 +200,5 @@ test("the child's response and runtime metadata are returned to the caller", { s
 		assert.equal(single.selectedProvider, "fake");
 		assert.equal(single.selectedModel, "fake-model");
 		assert.ok(single.usage.totalTokens >= 2);
-	});
-});
-
-test("a wall-clock deadline terminates a hung child with a timeout failure", { skip: IS_WINDOWS, timeout: 15_000 }, async () => {
-	await withSandbox({ workerDeadlineMs: 500 }, async () => {
-		process.env.FAKE_PI_HANG = "1";
-		const { tools } = loadExtension();
-		const started = Date.now();
-		const result = await tools.get("subagent").execute(
-			"call-1",
-			{ agent: "echo-agent", task: "hang forever", background: false },
-			new AbortController().signal,
-			undefined,
-			context(),
-		);
-		const elapsedMs = Date.now() - started;
-
-		assert.ok(elapsedMs < 10_000, `expected the deadline to resolve well under the test timeout, took ${elapsedMs}ms`);
-		assert.equal(result.details.workflowStatus, "failed");
-		assert.equal(result.details.results[0].failure?.kind, "timeout");
 	});
 });

@@ -157,9 +157,8 @@ test("waitFor resolves instantly for already-finished jobs", async () => {
 	await manager.wait(job.id);
 
 	const started = Date.now();
-	const result = await manager.waitFor([job.id], { timeoutMs: 5000 });
+	const result = await manager.waitFor([job.id], {});
 	assert.ok(Date.now() - started < 50);
-	assert.equal(result.timedOut, false);
 	assert.equal(result.aborted, false);
 	assert.deepEqual(result.missing, []);
 	assert.equal(result.jobs.length, 1);
@@ -183,7 +182,7 @@ test("waitFor mode:all waits for the slowest job", async () => {
 	});
 
 	let resolved = false;
-	const pending = manager.waitFor([fast.id, slow.id], { mode: "all", timeoutMs: 5000 }).then((result) => {
+	const pending = manager.waitFor([fast.id, slow.id], { mode: "all" }).then((result) => {
 		resolved = true;
 		return result;
 	});
@@ -194,7 +193,6 @@ test("waitFor mode:all waits for the slowest job", async () => {
 	releaseSlow();
 	const result = await pending;
 	assert.equal(resolved, true);
-	assert.equal(result.timedOut, false);
 	assert.equal(result.jobs.length, 2);
 	assert.ok(result.jobs.every((j) => j.status === "completed"));
 });
@@ -214,8 +212,7 @@ test("waitFor mode:any returns after the first job finishes", async () => {
 		run: async () => new Promise<string>(() => {}),
 	});
 
-	const result = await manager.waitFor([fast.id, slow.id], { mode: "any", timeoutMs: 5000 });
-	assert.equal(result.timedOut, false);
+	const result = await manager.waitFor([fast.id, slow.id], { mode: "any" });
 	assert.equal(result.jobs.length, 2);
 	const fastSnapshot = result.jobs.find((j) => j.id === fast.id);
 	const slowSnapshot = result.jobs.find((j) => j.id === slow.id);
@@ -223,27 +220,6 @@ test("waitFor mode:any returns after the first job finishes", async () => {
 	assert.equal(slowSnapshot?.status, "running");
 });
 
-test("waitFor times out while leaving the still-running job untouched", async () => {
-	let releaseSlow!: () => void;
-	const manager = new SubagentJobManager<string>();
-	const job = manager.start({
-		mode: "single",
-		description: "slow",
-		workers: [worker],
-		run: async () => new Promise<string>((resolve) => (releaseSlow = () => resolve("eventually done"))),
-	});
-
-	const result = await manager.waitFor([job.id], { timeoutMs: 20 });
-	assert.equal(result.timedOut, true);
-	assert.equal(result.aborted, false);
-	assert.equal(result.jobs.length, 1);
-	assert.equal(result.jobs[0].status, "running");
-
-	releaseSlow();
-	const finished = await manager.wait(job.id);
-	assert.equal(finished?.status, "completed");
-	assert.equal(finished?.result, "eventually done");
-});
 
 test("waitFor abort via AbortSignal resolves without cancelling the job", async () => {
 	let releaseSlow!: () => void;
@@ -256,12 +232,11 @@ test("waitFor abort via AbortSignal resolves without cancelling the job", async 
 	});
 
 	const controller = new AbortController();
-	const pending = manager.waitFor([job.id], { timeoutMs: 5000, signal: controller.signal });
+	const pending = manager.waitFor([job.id], { signal: controller.signal });
 	await new Promise((resolve) => setTimeout(resolve, 10));
 	controller.abort();
 	const result = await pending;
 	assert.equal(result.aborted, true);
-	assert.equal(result.timedOut, false);
 	assert.equal(result.jobs[0].status, "running");
 
 	releaseSlow();
@@ -279,7 +254,7 @@ test("waitFor reports unknown ids as missing", async () => {
 	});
 	await manager.wait(job.id);
 
-	const result = await manager.waitFor([job.id, "sa-unknown"], { timeoutMs: 5000 });
+	const result = await manager.waitFor([job.id, "sa-unknown"], {});
 	assert.deepEqual(result.missing, ["sa-unknown"]);
 	assert.equal(result.jobs.length, 1);
 	assert.equal(result.jobs[0].id, job.id);
@@ -288,11 +263,10 @@ test("waitFor reports unknown ids as missing", async () => {
 test("waitFor resolves immediately for an empty id list", async () => {
 	const manager = new SubagentJobManager<string>();
 	const started = Date.now();
-	const result = await manager.waitFor([], { timeoutMs: 5000 });
+	const result = await manager.waitFor([], {});
 	assert.ok(Date.now() - started < 50);
 	assert.deepEqual(result.jobs, []);
 	assert.deepEqual(result.missing, []);
-	assert.equal(result.timedOut, false);
 	assert.equal(result.aborted, false);
 });
 
@@ -307,8 +281,7 @@ test("waitFor does not reject when a job's run function rejects", async () => {
 		},
 	});
 
-	const result = await manager.waitFor([job.id], { timeoutMs: 5000 });
-	assert.equal(result.timedOut, false);
+	const result = await manager.waitFor([job.id], {});
 	assert.equal(result.jobs[0].status, "failed");
 });
 
@@ -349,8 +322,7 @@ test("waitFor never returns before the completion hook for a finished job has ru
 	while (manager.get(job.id)?.status !== "completed") await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.deepEqual(finished, [], "precondition: the hook is still in flight");
 
-	const result = await manager.waitFor([job.id], { timeoutMs: 5000 });
-	assert.equal(result.timedOut, false);
+	const result = await manager.waitFor([job.id], {});
 	assert.deepEqual(finished, [job.id], "waitFor must not return ahead of the completion hook");
 });
 
@@ -370,8 +342,7 @@ test("waitFor mode:any also waits for the finished job's completion hook", async
 		run: () => new Promise<string>((resolve) => setTimeout(() => resolve("slow"), 200)),
 	});
 
-	const result = await manager.waitFor([fast.id, slow.id], { mode: "any", timeoutMs: 5000 });
-	assert.equal(result.timedOut, false);
+	const result = await manager.waitFor([fast.id, slow.id], { mode: "any" });
 	assert.deepEqual(finished, [fast.id]);
 	assert.equal(manager.get(slow.id)?.status, "running", "the slower job is left running");
 });

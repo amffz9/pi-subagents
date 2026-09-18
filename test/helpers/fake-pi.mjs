@@ -15,14 +15,8 @@
  *    spawn call produced.
  *  - Writes one runtime-metadata line to fd 3, mirroring the child-reporter
  *    protocol the parent listens for.
- *  - Writes message_end lines to stdout and exits 0 — unless FAKE_PI_HANG
- *    is set, in which case it stays alive (still killable by a signal) so
- *    the worker-deadline path can be exercised.
- *  - FAKE_PI_MESSAGES (default 1) and FAKE_PI_SPEND_USD (default 0) control
- *    how many assistant turns it emits and what each one costs, so budget
- *    enforcement can be driven from a real streaming child. A child that
- *    spends past its budget then hangs, so the parent has to terminate it —
- *    which is the behaviour under test.
+ *  - Writes one message_end line to stdout and exits 0 — unless FAKE_PI_HANG
+ *    is set, in which case it stays alive until the parent explicitly cancels it.
  *  - FAKE_PI_WRITE_FILE, if set, writes FAKE_PI_WRITE_CONTENT (default
  *    "worker output\n") to that path, relative to the child's cwd — used by
  *    test/workflow-worktrees.test.ts to simulate a worker editing a file
@@ -128,13 +122,12 @@ function recordAttempt(file) {
 }
 
 function stayAlive() {
-	// Stay alive without exiting so a wall-clock deadline or a budget breach can
-	// terminate this process via signal. No handler is installed, so default
-	// signal disposition (terminate) applies.
+	// Stay alive until the parent cancels the worker. No handler is installed, so
+	// the default signal disposition (terminate) applies.
 	setInterval(() => {}, 60_000);
 }
 
-function assistantMessage(spendUsd) {
+function assistantMessage() {
 	return {
 		type: "message_end",
 		message: {
@@ -149,7 +142,7 @@ function assistantMessage(spendUsd) {
 				cacheRead: 0,
 				cacheWrite: 0,
 				totalTokens: 2,
-				cost: { input: spendUsd, output: 0, cacheRead: 0, cacheWrite: 0, total: spendUsd },
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
 			stopReason: "stop",
 			timestamp: 0,
@@ -203,22 +196,15 @@ const replyText =
 if (process.env.FAKE_PI_ASK) {
 	const channelDir = process.env.PI_SUBAGENT_CHANNEL;
 	const answer = channelDir ? await askSupervisor(channelDir, process.env.FAKE_PI_ASK) : "(no channel)";
-	const message = assistantMessage(0);
+	const message = assistantMessage();
 	message.message.content = [{ type: "text", text: `answer: ${answer}` }];
 	process.stdout.write(`${JSON.stringify(message)}\n`);
 	process.exit(0);
 } else if (process.env.FAKE_PI_HANG === "1" || hangForThisTask) {
 	stayAlive();
 } else {
-	const count = Number.parseInt(process.env.FAKE_PI_MESSAGES ?? "1", 10) || 1;
-	const spendUsd = Number.parseFloat(process.env.FAKE_PI_SPEND_USD ?? "0") || 0;
-	for (let index = 0; index < count; index++) {
-		const message = assistantMessage(spendUsd);
-		if (replyText !== undefined) message.message.content = [{ type: "text", text: replyText }];
-		process.stdout.write(`${JSON.stringify(message)}\n`);
-	}
-	// A child that emitted more than one turn is simulating a long run: it waits
-	// to be stopped rather than exiting, so the parent's enforcement is what ends it.
-	if (count > 1) stayAlive();
-	else process.exit(0);
+	const message = assistantMessage();
+	if (replyText !== undefined) message.message.content = [{ type: "text", text: replyText }];
+	process.stdout.write(`${JSON.stringify(message)}\n`);
+	process.exit(0);
 }
