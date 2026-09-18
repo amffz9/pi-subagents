@@ -45,8 +45,16 @@ test("message claims expire and delivery/acknowledgement have explicit transitio
  registry.createWorkflow("workflow", "single", "test");
  const queue = new MessageQueue(registry);
  queue.enqueue({ ...queueInput("question"), id: "question" });
- assert.equal(queue.claimFor("supervisor", "supervisor").length, 1);
- assert.equal(queue.list("workflow")[0].state, "claimed");
+ const firstClaim = queue.claimFor("supervisor", "supervisor");
+ assert.equal(firstClaim.length, 1);
+ assert.equal(firstClaim[0].state, "claimed");
+ assert.equal(firstClaim[0].sourceKind, "agent_run");
+ assert.equal(firstClaim[0].destinationKind, "supervisor");
+ const listed = queue.list("workflow")[0];
+ assert.equal(listed.state, "claimed");
+ assert.equal(listed.workflowId, "workflow");
+ assert.equal(listed.sourceKind, "agent_run");
+ assert.equal(listed.destinationKind, "supervisor");
  assert.equal(queue.claimFor("supervisor", "supervisor", 1, -1).length, 1);
  assert.equal(queue.markDelivered("question"), true);
  assert.equal(queue.acknowledge("question"), true);
