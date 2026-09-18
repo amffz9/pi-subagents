@@ -7,6 +7,9 @@
  */
 
 import * as path from "node:path";
+import * as os from "node:os";
+import { rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import {
 	CONFIG_DIR_NAME,
@@ -17,7 +20,9 @@ import {
 	keyHint,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 import { canUseAgentScope } from "./access-policy.ts";
+import { AgentRegistry, MessageQueue, type RunState } from "./agent-registry.ts";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 import {
 	BACKGROUND_USAGE_ENTRY_TYPE,
@@ -215,6 +220,11 @@ function renderExpandedResult(details: SubagentDetails, theme: any): Distributed
 export default function subagentExtension(pi: ExtensionAPI): void {
 	let latestContext: ExtensionContext | undefined;
 	let shuttingDown = false;
+	// The registry is intentionally session-private and is supplementary to the
+	// existing in-memory job manager (which remains authoritative for execution).
+	let registry: AgentRegistry | undefined;
+	let messageQueue: MessageQueue | undefined;
+	let registryPath: string | undefined;
 	const backgroundUsage = new BackgroundUsageLedger();
 
 	const store = new DurableStore({
@@ -249,6 +259,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	};
 	const noteWorkflowFinished = (job: SubagentJob<SubagentToolResult, SingleResult> | undefined) => {
 		if (!job) return;
+		registry?.finishWorkflow(job.id, job.status === "completed" ? "completed" : job.status === "cancelled" ? "cancelled" : "failed", job.error);
 		closeChannels(job.id);
 		// A keepAlive job's children outlive its workflow on purpose, so they are
 		// only reaped by subagent_stop or session shutdown — not here.
@@ -308,6 +319,9 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		let asked = false;
 		for (const entry of channels.values()) {
 			for (const question of entry.channel.collect()) {
+				// Keep the legacy file channel for worker compatibility, while shadowing
+				// every question in SQLite with the same stable id.
+				messageQueue?.enqueue({ id: question.id, workflowId: entry.jobId, sourceKind: "agent_run", sourceId: `${entry.jobId}:${entry.workerIndex}:0`, destinationKind: "supervisor", destinationId: registry?.sessionId ?? "supervisor", kind: "question", replyTo: null, body: question.text });
 				pendingQuestions.set(question.id, { jobId: entry.jobId, workerIndex: entry.workerIndex, question });
 				projection.workerQuestionAsked({
 					workflowId: entry.jobId,
@@ -445,8 +459,11 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		}
 
 		const [questionId, pending] = candidates[0];
-		pendingQuestions.delete(questionId);
-		announcedQuestions.delete(questionId);
+		// SQLite's conditional transition preserves first-answer-wins for tools
+		// that inspect or eventually consume the queue across processes.
+		// The filesystem channel is still the worker's compatibility transport and
+		// is authoritative for delivery. Do not mark the registry question answered
+		// until its atomic answer file has been written successfully.
 		const entry = channels.get(`${pending.jobId}:${pending.workerIndex}`);
 		if (!entry?.channel.answer(questionId, input.text)) {
 			return {
@@ -455,6 +472,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 				message: `Could not deliver the answer to ${questionId}; the worker may have already stopped.`,
 			};
 		}
+		const recorded = messageQueue?.reply(questionId, { workflowId: pending.jobId, sourceKind: "supervisor", sourceId: registry?.sessionId ?? "supervisor", destinationKind: "agent_run", destinationId: `${pending.jobId}:${pending.workerIndex}:0`, kind: "answer", body: input.text }) ?? true;
+		if (!recorded) return { answered: false, questionId, message: `Answer was delivered to ${questionId}, but its registry record could not be updated.` };
+		pendingQuestions.delete(questionId);
+		announcedQuestions.delete(questionId);
 		projection.workerQuestionResolved({
 			workflowId: pending.jobId,
 			workerId: `${pending.workerIndex + 1}:worker`,
@@ -832,6 +853,20 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", async (event, ctx) => {
 		latestContext = ctx;
 		shuttingDown = false;
+		// A failed registry is degraded observability, never a reason to prevent
+		// delegation. node:sqlite remains isolated behind AgentRegistry.
+		try {
+			const sessionId = ctx.sessionManager?.getSessionId?.() ?? `anonymous-${Date.now()}`;
+			// Session ids originate outside this extension. Never use one as a path
+			// component: a digest is stable without permitting path traversal.
+			const sessionDirectory = createHash("sha256").update(sessionId).digest("hex");
+			registryPath = path.join(os.tmpdir(), "pi-subagents", sessionDirectory, "registry.sqlite");
+			registry = new AgentRegistry(registryPath, sessionId, sessionId);
+			// A prior owner cannot still be represented as running after a session
+			// restart; process leases below remain the authority for reaping it.
+			registry.reconcileInterruptedRuns();
+			messageQueue = new MessageQueue(registry);
+		} catch { registry = undefined; messageQueue = undefined; registryPath = undefined; }
 		const entries = (ctx.sessionManager?.getEntries?.() ?? []) as SessionEntryLike[];
 		const restored = restoreState(entries);
 
@@ -925,6 +960,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			channelPoll = undefined;
 		}
 		store.flush();
+		try { registry?.close(); if (registryPath) rmSync(path.dirname(registryPath), { recursive: true, force: true }); } catch {}
+		registry = undefined;
+		messageQueue = undefined;
+		registryPath = undefined;
 		latestContext = undefined;
 	});
 
@@ -941,6 +980,51 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			const details = event.details as SubagentResponseDetails | undefined;
 			if (details?.isError) return { isError: true };
 		}
+	});
+
+	pi.registerTool({
+		name: "subagent_agents",
+		label: "Subagent Agents",
+		description: "List discovered subagent definitions from the session registry.",
+		parameters: Type.Object({}),
+		async execute() {
+			const agents = registry?.listAgents() ?? [];
+			return { content: [{ type: "text", text: agents.length ? agents.map((a: any) => `${a.name} (${a.scope}) — ${a.description}`).join("\n") : "No agents have been discovered in this session." }], details: { agents } };
+		},
+	});
+
+	pi.registerTool({
+		name: "subagent_status",
+		label: "Subagent Status",
+		description: "Inspect registry-backed concrete subagent runs and their lifecycle state.",
+		parameters: Type.Object({ jobId: Type.Optional(Type.String()) }),
+		async execute(_id, params: { jobId?: string }) {
+			const runs = registry?.listRuns(params.jobId) ?? [];
+			return { content: [{ type: "text", text: runs.length ? runs.map((r) => `${r.workflowId} worker ${r.workerIndex + 1}: ${r.state}${r.currentActivity ? ` — ${r.currentActivity}` : ""}`).join("\n") : "No registry runs found." }], details: { runs } };
+		},
+	});
+
+	pi.registerTool({
+		name: "subagent_transcript",
+		label: "Subagent Transcript",
+		description: "Return a bounded, redacted page of a worker transcript retained by the registry.",
+		parameters: Type.Object({ jobId: Type.String(), worker: Type.Integer({ minimum: 1 }), offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })) }),
+		async execute(_id, params: { jobId: string; worker: number; offset?: number; limit?: number }) {
+			const runId = `${params.jobId}:${params.worker - 1}:0`;
+			const entries = registry?.transcript(runId, params.offset, params.limit) ?? [];
+			return { content: [{ type: "text", text: entries.length ? entries.map((e: any) => `[${e.sequence}] ${e.role}: ${e.content}${e.truncated ? " [truncated]" : ""}`).join("\n\n") : "No retained transcript entries." }], details: { runId, entries } };
+		},
+	});
+
+	pi.registerTool({
+		name: "subagent_messages",
+		label: "Subagent Messages",
+		description: "Inspect explicit registry message lifecycle records for a workflow.",
+		parameters: Type.Object({ jobId: Type.Optional(Type.String()) }),
+		async execute(_id, params: { jobId?: string }) {
+			const messages = messageQueue?.list(params.jobId) ?? [];
+			return { content: [{ type: "text", text: messages.length ? messages.map((m) => `${m.id}: ${m.kind} ${m.sourceKind}→${m.destinationKind} (${m.state})`).join("\n") : "No registry messages found." }], details: { messages } };
+		},
 	});
 
 	pi.registerTool({
@@ -1321,6 +1405,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 			if (!backgroundPolicy.allowed) return rejected(backgroundPolicy.reason!);
 
 			const discovery = discoverAgents(ctx.cwd, agentScope);
+			registry?.registerDiscoveredAgents(discovery.agents, discovery.diagnostics);
 			if (!mode) {
 				const available = discovery.agents.map((agent) => `${agent.name} (${agent.source})`).join(", ") || "none";
 				const diagnostic = discovery.diagnostics[0]?.message;
@@ -1423,6 +1508,10 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 						background ? undefined : onUpdate,
 						(index, status, result) => {
 							jobs.updateWorker(jobId, index, status, result);
+							const runId = `${jobId}:${index}:0`;
+							const runState: RunState = status === "queued" ? "queued" : status === "running" ? "running" : status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
+							registry?.updateRunState(runId, runState, { activity: status, progress: result ? getResultOutput(result) : undefined, failure: result?.failure?.message });
+							if (result) registry?.appendTranscriptEntry(runId, "assistant", getResultOutput(result));
 							recordBackgroundUsage(jobId, index, result);
 							const workerId = `${index + 1}:${workers[index]?.agent ?? "worker"}`;
 							projection.workerStateChanged({
@@ -1464,10 +1553,12 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 									);
 								}
 								: undefined,
-							onWorkerSpawn: (workerIndex, pid, sessionMarker) =>
+							onWorkerSpawn: (workerIndex, pid, sessionMarker) => {
+								registry?.updateRunState(`${jobId}:${workerIndex}:0`, "running", { pid, activity: sessionMarker });
 								store.update((state) => {
 									state.leases.push({ pid, workflowId: jobId, workerIndex, startedAt: Date.now(), sessionMarker });
-								}),
+								});
+							},
 							onWorkerExit: (workerIndex) =>
 								store.update((state) => {
 									state.leases = state.leases.filter(
@@ -1478,6 +1569,8 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 					),
 			});
 
+			registry?.createWorkflow(job.id, mode, job.description, background ? completionPolicy : "synchronous");
+			workers.forEach((worker, index) => registry?.createRun(job.id, index, discovery.agents.find((agent) => agent.name === worker.agent), keepAlive ? "rpc" : "oneshot"));
 			noteWorkflowStarted(job, background ? completionPolicy : "synchronous");
 			if (keepAlive) {
 				// Recorded so subagent_send can rebuild the same worker identity and
