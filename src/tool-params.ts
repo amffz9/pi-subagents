@@ -197,6 +197,7 @@ export type SubagentAnswerInput = Static<typeof SubagentAnswerParams>;
 
 export const SubagentStopParams = Type.Object({
 	jobId: Type.String({ description: "Job whose persistent workers should be stopped" }),
+	hard: Type.Optional(Type.Boolean({ description: "Immediately terminate an active worker instead of asking it to finish its current turn" })),
 });
 
 export type SubagentStopInput = Static<typeof SubagentStopParams>;

@@ -529,13 +529,35 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		return transport;
 	};
 
-	const stopPersistent = async (jobId: string) => {
-		const transport = persistent.get(jobId);
-		if (!transport) return false;
+	const removePersistent = (jobId: string, transport: RpcWorkerTransport) => {
+		// Do not make the job unroutable while a cooperative stop is still
+		// awaiting its final turn and process cleanup.
+		if (persistent.get(jobId) !== transport) return;
 		persistent.delete(jobId);
 		persistentCalls.delete(jobId);
-		await transport.stopAll();
-		return true;
+	};
+
+	const stopPersistent = async (jobId: string, hard = false): Promise<"missing" | "requested" | "stopped"> => {
+		const transport = persistent.get(jobId);
+		if (!transport) return "missing";
+		if (hard) {
+			await transport.stopAll();
+			removePersistent(jobId, transport);
+			return "stopped";
+		}
+		const stop = transport.cooperativeStopAll();
+		// Active turns are intentionally still addressable until the child exits.
+		// Cleanup also happens if the turn fails or its caller aborts.
+		void stop.completion.then(() => {
+			removePersistent(jobId, transport);
+			if (!stop.requested) return;
+			registry?.appendRunEvent(`${jobId}:0:0`, "stop_completed", "Persistent worker process terminated after cooperative stop.");
+			messageQueue?.enqueue({ workflowId: jobId, sourceKind: "supervisor", sourceId: registry?.sessionId ?? "supervisor", destinationKind: "agent_run", destinationId: `${jobId}:0:0`, kind: "stop", replyTo: null, body: "Cooperative stop completed; persistent worker process terminated." });
+		});
+		if (stop.requested) return "requested";
+		await stop.completion;
+		removePersistent(jobId, transport);
+		return "stopped";
 	};
 
 	/** Refresh an open overlay; a no-op when nothing is showing. */
@@ -950,7 +972,7 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		await jobs.cancelAll(false);
 		// keepAlive children are deliberately not reaped when their workflow ends,
 		// so shutdown is the backstop that stops them outliving the session.
-		for (const jobId of [...persistent.keys()]) await stopPersistent(jobId);
+		for (const jobId of [...persistent.keys()]) await stopPersistent(jobId, true);
 		for (const entry of [...channels.values()]) entry.channel.close();
 		channels.clear();
 		pendingQuestions.clear();
@@ -1245,22 +1267,27 @@ export default function subagentExtension(pi: ExtensionAPI): void {
 		name: "subagent_stop",
 		label: "Subagent Stop",
 		description:
-			"Stop a persistent subagent job's worker processes. Always stop a keepAlive job once you are done with it; its child process otherwise stays resident until the session ends.",
+			"Stop a persistent subagent job's worker processes. During an active turn this asks the worker to finish and return its final response at the next safe boundary, then terminates it; use hard: true only for immediate termination.",
 		promptSnippet: "Stop a persistent subagent's worker processes",
 		parameters: SubagentStopParams,
 		async execute(_toolCallId, params: SubagentStopInput, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> {
 			latestContext = ctx;
-			const stopped = await stopPersistent(params.jobId);
+			const outcome = await stopPersistent(params.jobId, params.hard === true);
+			if (outcome !== "missing") {
+				const body = outcome === "requested" ? "Cooperative stop requested; waiting for the active turn to settle." : "Persistent worker process terminated.";
+				registry?.appendRunEvent(`${params.jobId}:0:0`, outcome === "requested" ? "stop_requested" : "stop_completed", body, { hard: params.hard === true });
+				messageQueue?.enqueue({ workflowId: params.jobId, sourceKind: "supervisor", sourceId: registry?.sessionId ?? "supervisor", destinationKind: "agent_run", destinationId: `${params.jobId}:0:0`, kind: "stop", replyTo: null, body });
+			}
 			return {
-				content: [
-					{
-						type: "text",
-						text: stopped
+				content: [{
+					type: "text",
+					text: outcome === "requested"
+						? `Requested cooperative stop for persistent subagent job ${params.jobId}. It will terminate after its current turn returns a final response.`
+						: outcome === "stopped"
 							? `Stopped persistent subagent job ${params.jobId}.`
 							: `No persistent subagent job ${params.jobId} was running.`,
-					},
-				],
-				details: { jobId: params.jobId, stopped },
+				}],
+				details: { jobId: params.jobId, stopped: outcome === "stopped", requested: outcome === "requested", hard: params.hard === true },
 			};
 		},
 	});

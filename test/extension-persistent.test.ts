@@ -188,6 +188,30 @@ test("subagent_stop releases a persistent job, after which it can no longer be c
 	});
 });
 
+test("subagent_stop cooperatively requests an active turn and only removes routing after cleanup", { skip: IS_WINDOWS, timeout: 15_000 }, async () => {
+	await withSandbox(
+		async (loaded, ctx, sandbox) => {
+			const started = await loaded.tools.get("subagent").execute(
+				"call-active",
+				{ agent: "helper", task: "long task", background: true, keepAlive: true, completion: "notify" },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			);
+			const jobId = started.details.jobId;
+			assert.ok(await waitUntil(() => readLog(sandbox.logPath).some((entry) => entry.kind === "received" && entry.command?.type === "prompt")));
+			const stopped = await loaded.tools.get("subagent_stop").execute("call-stop", { jobId }, new AbortController().signal, undefined, ctx);
+			assert.equal(stopped.details.requested, true);
+			assert.equal(stopped.details.stopped, false);
+			assert.match(stopped.content[0].text, /Requested cooperative stop/);
+			assert.ok(await waitUntil(() => readLog(sandbox.logPath).some((entry) => entry.kind === "received" && entry.command?.type === "steer" && /stop work/.test(entry.command?.message ?? ""))));
+			await new Promise((resolve) => setTimeout(resolve, 750));
+			assert.equal((await send(loaded, ctx, jobId, "still there?")).details.delivered, false);
+		},
+		{ FAKE_PI_RPC_DELAY_MS: "500" },
+	);
+});
+
 test("stopping a job that was never persistent is reported rather than pretending to succeed", { skip: IS_WINDOWS }, async () => {
 	await withSandbox(async (loaded, ctx) => {
 		const stopped = await loaded.tools

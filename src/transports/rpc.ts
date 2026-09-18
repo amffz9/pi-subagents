@@ -179,6 +179,8 @@ class RpcWorker {
 	private currentJob: RpcJob | undefined;
 	private killTimer: ReturnType<typeof setTimeout> | undefined;
 	private abortFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+	/** A cooperative stop lets the in-flight turn produce its final answer first. */
+	private stopAfterCurrent = false;
 	private stderrTail = "";
 	private settings: SubagentSettings | undefined;
 	private runtime: WorkerRuntime | undefined;
@@ -249,20 +251,60 @@ class RpcWorker {
 	async stop(): Promise<void> {
 		if (this.dead) return;
 		if (!this.proc) {
-			this.dead = true;
-			this.onRemove(this.key);
+			this.stopBeforeSpawn();
 			return;
 		}
 		if (this.exited) return;
-		await new Promise<void>((resolve) => {
-			this.stopWaiters.push(resolve);
+		const completion = this.waitForStop();
+		this.terminateSelf();
+		await completion;
+	}
+
+	/**
+	 * Ask an active turn to finish at its next safe boundary, then reap its
+	 * process. Idle workers are reaped now. The returned promise always tracks
+	 * actual process cleanup, not merely acceptance of the request.
+	 */
+	cooperativeStop(): { requested: boolean; completion: Promise<void> } {
+		if (this.dead) return { requested: false, completion: Promise.resolve() };
+		// Spawn preparation is asynchronous. Remember the request so the first
+		// prompt is immediately steered once the child is ready, rather than
+		// reporting a completed stop and leaking that just-starting child.
+		if (!this.proc) {
+			if (!this.currentJob) return { requested: false, completion: Promise.resolve() };
+			this.stopAfterCurrent = true;
+			return { requested: true, completion: new Promise<void>((resolve) => this.stopWaiters.push(resolve)) };
+		}
+		if (this.exited) return { requested: false, completion: Promise.resolve() };
+		const completion = this.waitForStop();
+		if (this.terminating || !this.currentJob) {
 			this.terminateSelf();
-		});
+			return { requested: false, completion };
+		}
+		this.stopAfterCurrent = true;
+		this.steer("Please stop work and return your final response at the next safe boundary.");
+		return { requested: true, completion };
+	}
+
+	private waitForStop(): Promise<void> {
+		if (this.dead || this.exited) return Promise.resolve();
+		return new Promise<void>((resolve) => this.stopWaiters.push(resolve));
 	}
 
 	// ------------------------------------------------------------------
 	// Queue draining
 	// ------------------------------------------------------------------
+
+	private stopBeforeSpawn(): void {
+		if (this.dead) return;
+		this.dead = true;
+		this.onRemove(this.key);
+		const job = this.currentJob;
+		this.currentJob = undefined;
+		if (job) job.cancel(new Error("Subagent RPC worker was stopped before it could start."));
+		for (const queuedJob of this.queue.splice(0)) queuedJob.cancel(new Error("Subagent RPC worker was stopped before it could start."));
+		for (const resolve of this.stopWaiters.splice(0)) resolve();
+	}
 
 	private pump(): void {
 		if (this.currentJob || this.dead) return;
@@ -297,6 +339,7 @@ class RpcWorker {
 	// ------------------------------------------------------------------
 
 	private async spawnChild(job: RpcJob): Promise<void> {
+		if (this.dead) return;
 		let promptFile: TemporaryPromptFile | undefined;
 		try {
 			promptFile = await createTemporaryPromptFile(job.agent.name, job.agent.systemPrompt);
@@ -305,6 +348,10 @@ class RpcWorker {
 				job,
 				`Failed to prepare the subagent's system prompt: ${error instanceof Error ? error.message : String(error)}`,
 			);
+			return;
+		}
+		if (this.dead) {
+			await promptFile?.cleanup();
 			return;
 		}
 		this.promptFileCleanup = promptFile?.cleanup;
@@ -348,6 +395,7 @@ class RpcWorker {
 		for (const queuedJob of this.queue.splice(0)) {
 			queuedJob.cancel(new Error("Subagent RPC worker could not start."));
 		}
+		for (const resolve of this.stopWaiters.splice(0)) resolve();
 	}
 
 	private attachListeners(proc: ChildProcess): void {
@@ -408,6 +456,9 @@ class RpcWorker {
 		job.requestId = requestId;
 		this.eventRing.clear();
 		this.writeCommand({ id: requestId, type: "prompt", message: createTaskInput(job.task) });
+		if (this.stopAfterCurrent) {
+			this.writeCommand({ id: randomUUID(), type: "steer", message: "Please stop work and return your final response at the next safe boundary." });
+		}
 	}
 
 	/** A malformed line must never crash the parent: skip anything that isn't a JSON object. */
@@ -522,7 +573,8 @@ class RpcWorker {
 			stderr: this.stderrTail,
 		});
 		job.finish(result);
-		this.pump();
+		if (this.stopAfterCurrent) this.terminateSelf();
+		else this.pump();
 	}
 
 	private failCurrentJob(failure: FailureDetails): void {
@@ -533,7 +585,8 @@ class RpcWorker {
 		result.exitCode = failure.exitCode ?? 1;
 		result.failure = failure;
 		job.finish(result);
-		this.pump();
+		if (this.stopAfterCurrent) this.terminateSelf();
+		else this.pump();
 	}
 
 	private finalizeDeath(code: number, signal?: NodeJS.Signals): void {
@@ -619,6 +672,10 @@ class RpcWorker {
 	 * oneshot.ts. A later run() for the same worker identity spawns fresh.
 	 */
 	private abortCurrentJob(): void {
+		if (!this.proc) {
+			this.stopBeforeSpawn();
+			return;
+		}
 		this.writeCommand({ type: "abort" });
 		this.terminateSelf();
 	}
@@ -693,6 +750,12 @@ export class RpcWorkerTransport implements WorkerTransport {
 	/** Stop every live worker, terminating each process tree. Safe to call repeatedly. */
 	async stopAll(): Promise<void> {
 		await Promise.all(Array.from(this.workers.values()).map((worker) => worker.stop()));
+	}
+
+	/** Request cooperative termination for active turns and return their cleanup promise. */
+	cooperativeStopAll(): { requested: boolean; completion: Promise<void> } {
+		const stops = Array.from(this.workers.values()).map((worker) => worker.cooperativeStop());
+		return { requested: stops.some((stop) => stop.requested), completion: Promise.all(stops.map((stop) => stop.completion)).then(() => undefined) };
 	}
 
 	private getOrCreateWorker(key: string): RpcWorker {

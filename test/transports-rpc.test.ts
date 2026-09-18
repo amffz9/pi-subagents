@@ -239,6 +239,22 @@ test("two overlapping prompts for the same worker are serialized so the second i
 	});
 });
 
+test("a cooperative stop steers an active turn, preserves its final response, then terminates the worker", { skip: IS_WINDOWS, timeout: 15_000 }, async () => {
+	await withSandbox(async ({ root, logPath }) => {
+		await withEnv({ FAKE_PI_RPC_DELAY_MS: "500" }, async () => {
+			const transport = new RpcWorkerTransport();
+			const run = transport.run(makeParams({ cwd: root, task: "finish safely" }));
+			await poll(() => readLog(logPath).some((r) => r.kind === "received" && (r as LogRecord & { command: { type: string } }).command.type === "prompt"));
+			const stop = transport.cooperativeStopAll();
+			assert.equal(stop.requested, true, "an active turn should receive a cooperative request");
+			const result = await run;
+			assert.match(getFinalOutput(result.messages), /fake rpc reply/, "the active turn should still return its final response");
+			await stop.completion;
+			assert.ok(readLog(logPath).some((r) => r.kind === "received" && (r as LogRecord & { command: { type: string; message?: string } }).command.type === "steer" && (r as LogRecord & { command: { message?: string } }).command.message?.includes("stop work")), "the stop request should use the steer protocol");
+		});
+	});
+});
+
 test("aborting the signal while a prompt is in flight terminates the child and yields a cancelled failure", { skip: IS_WINDOWS, timeout: 15_000 }, async () => {
 	await withSandbox(async ({ root, logPath }) => {
 		await withEnv({ FAKE_PI_RPC_HANG: "1" }, async () => {
